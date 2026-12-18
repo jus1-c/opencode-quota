@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { formatVilaoVnd, queryVilaoQuota, VILAO_PAT_METADATA_KEY } from "../src/lib/vilao.js";
 
