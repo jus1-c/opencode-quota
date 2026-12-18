@@ -8,19 +8,22 @@
  * own OAuth credentials (macOS Keychain first, then the local credentials file).
  */
 
+import { AsyncLocalStorage } from "async_hooks";
 import { execFile } from "child_process";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { existsSync } from "fs";
 import { readFile } from "fs/promises";
 import { homedir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
 
 import type { ErrorFacts } from "../core/errors.js";
+import { isDefaultClaudeConfigDir, readEnvClaudeConfigDir } from "./claude-agent-config.js";
 import { sanitizeDisplaySnippet, sanitizeDisplayText } from "./display-sanitize.js";
-import { failureFacts, parseRetryAfterMs, requestJson } from "./http.js";
+import { failureFacts, requestJson } from "./http.js";
 import { asRecord, finiteNumber, nonEmptyString } from "./json-guards.js";
 import { type CredentialRow, readCredentialRows, readOAuthLogin } from "./opencode-auth.js";
 import {
+  composeResolvedAuthIdentities,
   deriveResolvedAuthIdentity,
   loginListIdentity,
   type ResolvedAuthIdentity,
@@ -39,7 +42,6 @@ const ANTHROPIC_OAUTH_REUSE_MS = 60_000;
 const ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const ANTHROPIC_BETA_HEADER = "oauth-2025-04-20";
 const CLAUDE_CODE_CREDENTIALS_SERVICE = "Claude Code-credentials";
-const CLAUDE_KEYCHAIN_LOCATION = `macOS Keychain service ${CLAUDE_CODE_CREDENTIALS_SERVICE}`;
 const CLAUDE_NOT_AUTHENTICATED_MESSAGE =
   "Claude is not authenticated. Run `claude auth login` and try again.";
 const CLAUDE_NO_LOCAL_QUOTA_MESSAGE =
@@ -154,6 +156,8 @@ type AnthropicLocalDiagnostics = {
   checkedCommands: string[];
   message?: string;
   localQuota?: AnthropicQuotaResult;
+  credentialIdentity?: ResolvedAuthIdentity | null;
+  opaqueProbeId?: string;
 };
 
 /** A probe's value; `reuseUntilMs` ends its cache entry sooner than the usual few seconds. */
@@ -185,7 +189,7 @@ type ParsedAuthProbe = {
 const diagnosticsCache = new Map<string, ProbeCacheEntry<AnthropicDiagnostics>>();
 const localDiagnosticsCache = new Map<string, ProbeCacheEntry<AnthropicLocalDiagnostics>>();
 interface AnthropicOAuthProbeState {
-  cooldowns: Map<string, { failureCount: number; blockedUntilMs: number }>;
+  cooldowns: Map<string, { failureCount: number; blockedUntilMs: number; retryAtMs?: number }>;
   inFlight: Map<string, Promise<AnthropicFallbackQuota>>;
   recent: Map<string, { quota: AnthropicQuotaResult; checkedAtMs: number }>;
 }
@@ -243,7 +247,7 @@ export type AnthropicLogin = {
  */
 export async function readAnthropicLogins(): Promise<AnthropicLogin[]> {
   return (await readCredentialRows(["anthropic"], { methods: ["oauth"] })).flatMap((row) => {
-    if (row.integrationId !== "anthropic") return [];
+    if (row.integrationId !== "anthropic" || row.registered === false) return [];
     const auth = resolveAnthropicOAuth(row);
     return auth.state === "none" ? [] : [{ row, auth }];
   });
@@ -504,12 +508,46 @@ function parseClaudeCredentials(
   }
 }
 
+/**
+ * Builds the child-process environment for a scoped Claude config folder:
+ * - `string`: deletes any `CLAUDE_CONFIG_DIR` (case-insensitively on Windows) and sets `CLAUDE_CONFIG_DIR`.
+ * - `null`: deletes any `CLAUDE_CONFIG_DIR` (case-insensitively on Windows) when scoping to the default folder.
+ * - `undefined`: inherits `baseEnv` unchanged (returns `undefined`).
+ */
+export function buildClaudeSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  scopedConfigDir: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv | undefined {
+  if (scopedConfigDir === undefined) return undefined;
+  const next: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (
+      platform === "win32" ? key.toLowerCase() === "claude_config_dir" : key === "CLAUDE_CONFIG_DIR"
+    ) {
+      continue;
+    }
+    next[key] = value;
+  }
+  if (scopedConfigDir !== null) {
+    next["CLAUDE_CONFIG_DIR"] = scopedConfigDir;
+  }
+  return next;
+}
+
 async function runCommand(
   file: string,
   args: string[],
   options: { windowsVerbatimArguments?: boolean } = {},
 ): Promise<CommandResult> {
-  return await new Promise<CommandResult>((resolve) => {
+  const scope = claudeConfigDirScope.getStore();
+  // A scoped Claude Agent configDir reaches the Claude CLI the way OpenCode passes it,
+  // deduplicating case-variant CLAUDE_CONFIG_DIR keys on Windows.
+  const env =
+    scope === undefined
+      ? undefined
+      : buildClaudeSubprocessEnv(process.env, scope.kind === "custom" ? scope.dir : null);
+  return await new Promise<CommandResult>((resolvePromise) => {
     execFile(
       file,
       args,
@@ -517,18 +555,19 @@ async function runCommand(
         encoding: "utf8",
         timeout: CLAUDE_COMMAND_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
+        ...(env ? { env } : {}),
         // Without a console of its own (`opencode serve --service`), Windows shows one per child.
         windowsHide: true,
         ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       },
       (error, stdout, stderr) => {
         if (!error) {
-          resolve({ code: 0, stdout, stderr, timedOut: false });
+          resolvePromise({ code: 0, stdout, stderr, timedOut: false });
           return;
         }
 
         const execError = error as Error & { code?: number | string; killed?: boolean };
-        resolve({
+        resolvePromise({
           code: typeof execError.code === "number" ? execError.code : null,
           stdout,
           stderr,
@@ -547,23 +586,98 @@ async function runCommand(
 async function readClaudeCredentialsFromMacOSKeychain(): Promise<ClaudeCredentialSourceResult | null> {
   if (process.platform !== "darwin") return null;
 
-  const result = await runCommand("security", [
-    "find-generic-password",
-    "-s",
-    CLAUDE_CODE_CREDENTIALS_SERVICE,
-    "-w",
-  ]);
-  if (result.code !== 0) return { state: "not-found", location: CLAUDE_KEYCHAIN_LOCATION };
+  const service = claudeKeychainCredentialsService();
+  const location = `macOS Keychain service ${service}`;
+  const result = await runCommand("security", ["find-generic-password", "-s", service, "-w"]);
+  if (result.code !== 0) return { state: "not-found", location };
 
   return parseClaudeCredentials(result.stdout, {
-    location: CLAUDE_KEYCHAIN_LOCATION,
-    parseFailureLabel: `Claude OAuth credentials from ${CLAUDE_KEYCHAIN_LOCATION}`,
+    location,
+    parseFailureLabel: `Claude OAuth credentials from ${location}`,
     allowPlainText: true,
   });
 }
 
+type ClaudeConfigDirScope = { kind: "default" } | { kind: "custom"; dir: string };
+
+/**
+ * The Claude config folder of one Claude Agent account (`settings.configDir`) while its quota is
+ * checked. It wins over CLAUDE_CONFIG_DIR, like OpenCode's per-model setting does.
+ */
+const claudeConfigDirScope = new AsyncLocalStorage<ClaudeConfigDirScope | undefined>();
+
+function scopedClaudeConfigDir(): string | undefined {
+  const scope = claudeConfigDirScope.getStore();
+  return scope?.kind === "custom" ? scope.dir : undefined;
+}
+
+function normalizeClaudeConfigDirScope(
+  configDir: string | undefined,
+): ClaudeConfigDirScope | undefined {
+  const envDir = readEnvClaudeConfigDir();
+  if (configDir === undefined) {
+    return envDir === undefined ? { kind: "default" } : undefined;
+  }
+  const normalized = resolve(configDir).normalize("NFC");
+  // Match OpenCode's withoutDefaultFolder(): when CLAUDE_CONFIG_DIR is unset, the default
+  // ~/.claude folder is used without setting CLAUDE_CONFIG_DIR so Keychain and CLI stay default.
+  if (envDir === undefined && isDefaultClaudeConfigDir(normalized)) {
+    return { kind: "default" };
+  }
+  return { kind: "custom", dir: configDir };
+}
+
+/** Runs `read` with Claude's config folder set to `configDir`; undefined keeps the default. */
+export function withClaudeConfigDir<T>(
+  configDir: string | undefined,
+  read: () => Promise<T>,
+): Promise<T> {
+  return claudeConfigDirScope.run(normalizeClaudeConfigDirScope(configDir), read);
+}
+
+/** Claude Code preserves an explicitly empty config directory and normalizes Unicode only. */
+function claudeConfigDir(): string {
+  return (
+    scopedClaudeConfigDir() ??
+    readEnvClaudeConfigDir() ??
+    join(homedir(), ".claude")
+  ).normalize("NFC");
+}
+
+function claudeCredentialsPath(): string {
+  return join(claudeConfigDir(), ".credentials.json");
+}
+
+/** Match Claude Code's storage identity, hashing before path joining can change the value. */
+function claudeKeychainCredentialsService(): string {
+  const secureStorageConfigDir = process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+  // An empty secure-storage override selects the default item even with a custom config dir.
+  if (secureStorageConfigDir === "") {
+    return CLAUDE_CODE_CREDENTIALS_SERVICE;
+  }
+  if (
+    secureStorageConfigDir === undefined &&
+    !readEnvClaudeConfigDir() &&
+    scopedClaudeConfigDir() === undefined
+  ) {
+    return CLAUDE_CODE_CREDENTIALS_SERVICE;
+  }
+
+  const directory =
+    secureStorageConfigDir === undefined
+      ? claudeConfigDir()
+      : secureStorageConfigDir.normalize("NFC");
+  const suffix = createHash("sha256").update(directory).digest("hex").slice(0, 8);
+  return `${CLAUDE_CODE_CREDENTIALS_SERVICE}-${suffix}`;
+}
+
+function claudeProbeCacheKey(binaryPath: string): string {
+  // Secure storage can switch accounts without changing the config directory or file path.
+  return JSON.stringify([binaryPath, claudeCredentialsPath(), claudeKeychainCredentialsService()]);
+}
+
 async function readClaudeCredentialsFromFile(): Promise<ClaudeCredentialSourceResult> {
-  const credentialsPath = join(homedir(), ".claude", ".credentials.json");
+  const credentialsPath = claudeCredentialsPath();
   const location = sanitizeDisplayText(credentialsPath);
 
   let content: string;
@@ -607,23 +721,25 @@ async function readClaudeOAuthAccessToken(): Promise<AnthropicCredentialsAccess>
   };
 }
 
-/** Records a 429 for this token and returns how long the usage probe stays paused. */
-function startAnthropicOAuthCooldown(tokenFingerprint: string, retryAfter: string | null): number {
+/** The local probe pauses at most 15 minutes. The store honors a longer Retry-After. */
+function startAnthropicOAuthCooldown(
+  tokenFingerprint: string,
+  serverRetryAtMs: number | undefined,
+) {
   const nowMs = Date.now();
   const failureCount = anthropicOAuthCooldowns.get(tokenFingerprint)?.failureCount ?? 0;
-  // Exponential backoff from 30s, raised to Retry-After, capped at 15 minutes.
-  const durationMs = Math.min(
+  const backoffMs = Math.min(
     ANTHROPIC_OAUTH_COOLDOWN_MAX_MS,
-    Math.max(
-      ANTHROPIC_OAUTH_BACKOFF_BASE_MS * 2 ** failureCount,
-      parseRetryAfterMs(retryAfter, nowMs) ?? 0,
-    ),
+    ANTHROPIC_OAUTH_BACKOFF_BASE_MS * 2 ** failureCount,
   );
+  const retryAtMs = Math.max(nowMs + backoffMs, serverRetryAtMs ?? 0);
+  const durationMs = Math.min(ANTHROPIC_OAUTH_COOLDOWN_MAX_MS, retryAtMs - nowMs);
   anthropicOAuthCooldowns.set(tokenFingerprint, {
     failureCount: failureCount + 1,
     blockedUntilMs: nowMs + durationMs,
+    retryAtMs,
   });
-  return durationMs;
+  return { durationMs, retryAtMs };
 }
 
 function getAnthropicOAuthCooldownMessage(remainingMs: number): string {
@@ -670,14 +786,11 @@ async function performAnthropicOAuthUsageRequest(
   });
   const status = reply.ok ? reply.status : reply.failure.status;
   // Any reply but a 429 ends the backoff; a 429 starts or extends it, even when its body stalls.
-  const cooldownMs =
+  const cooldown =
     status === 429 && !reply.ok
-      ? startAnthropicOAuthCooldown(
-          tokenFingerprint,
-          reply.failure.headers?.get("Retry-After") ?? null,
-        )
+      ? startAnthropicOAuthCooldown(tokenFingerprint, reply.failure.retryAtMs)
       : undefined;
-  if (status !== undefined && cooldownMs === undefined) {
+  if (status !== undefined && cooldown === undefined) {
     anthropicOAuthCooldowns.delete(tokenFingerprint);
   }
 
@@ -691,11 +804,10 @@ async function performAnthropicOAuthUsageRequest(
     return { state: "success", quota, fetchedAtMs };
   }
   const { failure } = reply;
-  // A 429 waits out the cooldown, which is at least its Retry-After.
   const facts =
-    cooldownMs === undefined
+    cooldown === undefined
       ? failureFacts(failure)
-      : { ...failureFacts(failure), retryAtMs: Date.now() + cooldownMs };
+      : { ...failureFacts(failure), retryAtMs: cooldown.retryAtMs };
   if (failure.kind === "invalid_json") {
     return { state: "unavailable", detail: "Failed to parse Anthropic quota response", facts };
   }
@@ -710,9 +822,9 @@ async function performAnthropicOAuthUsageRequest(
   return {
     state: "unavailable",
     detail:
-      cooldownMs === undefined
+      cooldown === undefined
         ? errorDetail
-        : `${errorDetail} ${getAnthropicOAuthCooldownMessage(cooldownMs)}`,
+        : `${errorDetail} ${getAnthropicOAuthCooldownMessage(cooldown.durationMs)}`,
     facts,
     ...(failure.status === 401 || failure.status === 403 ? { rejected: true as const } : {}),
   };
@@ -731,7 +843,11 @@ async function queryAnthropicQuotaFromOAuthAccessToken(
     return {
       state: "unavailable",
       detail: getAnthropicOAuthCooldownMessage(cooldown.blockedUntilMs - nowMs),
-      facts: { code: "rate_limited", status: 429, retryAtMs: cooldown.blockedUntilMs },
+      facts: {
+        code: "rate_limited",
+        status: 429,
+        retryAtMs: cooldown.retryAtMs ?? cooldown.blockedUntilMs,
+      },
     };
   }
 
@@ -971,9 +1087,13 @@ async function getCachedAnthropicLocalDiagnostics(
   binaryPath?: string,
 ): Promise<AnthropicLocalDiagnostics> {
   const resolvedBinaryPath = resolveAnthropicBinaryPath(binaryPath);
-  return await getCachedProbe(localDiagnosticsCache, resolvedBinaryPath, async () => ({
-    value: await probeAnthropicLocalDiagnostics(resolvedBinaryPath),
-  }));
+  return await getCachedProbe(
+    localDiagnosticsCache,
+    claudeProbeCacheKey(resolvedBinaryPath),
+    async () => ({
+      value: await probeAnthropicLocalDiagnostics(resolvedBinaryPath),
+    }),
+  );
 }
 
 function buildDiagnostics(
@@ -1058,13 +1178,16 @@ export async function getAnthropicDiagnostics(
   options: AnthropicProbeOptions = {},
 ): Promise<AnthropicDiagnostics> {
   const binaryPath = resolveAnthropicBinaryPath(options.binaryPath);
-  return await getCachedProbe(diagnosticsCache, binaryPath, () =>
+  return await getCachedProbe(diagnosticsCache, claudeProbeCacheKey(binaryPath), () =>
     probeAnthropicDiagnostics(binaryPath, options.requestTimeoutMs),
   );
 }
 
 export async function hasAnthropicCredentialsConfigured(
-  options: AnthropicProbeOptions & { useClaudeCodeCredentials?: boolean } = {},
+  options: AnthropicProbeOptions & {
+    useClaudeCodeCredentials?: boolean;
+    configDirs?: ReadonlyArray<string | undefined>;
+  } = {},
 ): Promise<boolean> {
   try {
     // A login OpenCode could not return still counts, so it shows as an error.
@@ -1073,21 +1196,83 @@ export async function hasAnthropicCredentialsConfigured(
     // Fall back to the existing local Claude CLI probe.
   }
 
-  try {
-    const diagnostics = await getCachedAnthropicLocalDiagnostics(options.binaryPath);
-    return diagnostics.installed && diagnostics.authStatus === "authenticated";
-  } catch {
-    return false;
-  }
+  const dirs =
+    options.configDirs && options.configDirs.length > 0 ? options.configDirs : [undefined];
+  const configured = await Promise.all(
+    dirs.map(async (dir) => {
+      try {
+        const diagnostics = await (dir === undefined && options.configDirs === undefined
+          ? getCachedAnthropicLocalDiagnostics(options.binaryPath)
+          : withClaudeConfigDir(dir, () => getCachedAnthropicLocalDiagnostics(options.binaryPath)));
+        return diagnostics.installed && diagnostics.authStatus === "authenticated";
+      } catch {
+        return false;
+      }
+    }),
+  );
+  return configured.some(Boolean);
+}
+
+/** Fingerprint each folder independently, including CLI-only logins with no readable token. */
+async function claudeFolderIdentity(
+  dir: string | undefined,
+  options: AnthropicProbeOptions & { configDirs?: ReadonlyArray<string | undefined> },
+): Promise<ResolvedAuthIdentity | null> {
+  return await withClaudeConfigDir(dir, async () => {
+    const qualifiers = [claudeConfigDir(), claudeKeychainCredentialsService()];
+    const marker = (value: string) =>
+      options.configDirs
+        ? deriveResolvedAuthIdentity({
+            providerId: "anthropic:claude-folder-state",
+            principal: { kind: "stable-id", value },
+            qualifiers,
+          })
+        : null;
+
+    let local: AnthropicLocalDiagnostics;
+    try {
+      local = await getCachedAnthropicLocalDiagnostics(options.binaryPath);
+    } catch {
+      return marker(randomUUID());
+    }
+    if (!local.localQuota && local.authStatus !== "authenticated") {
+      return (options.configDirs?.length ?? 0) > 1 ? marker(local.authStatus) : null;
+    }
+
+    const credentials = await readClaudeOAuthAccessToken();
+    const identity =
+      credentials.state === "configured"
+        ? await deriveResolvedAuthIdentity({
+            providerId: "anthropic:claude-credentials",
+            principal: { kind: "credential", value: credentials.accessToken },
+            qualifiers,
+          })
+        : null;
+
+    // A token swap can precede expiry of both the CLI probe and its derived quota.
+    const key = claudeProbeCacheKey(resolveAnthropicBinaryPath(options.binaryPath));
+    if (local.credentialIdentity !== undefined && local.credentialIdentity !== identity) {
+      localDiagnosticsCache.delete(key);
+      local = await getCachedAnthropicLocalDiagnostics(options.binaryPath);
+    }
+    if (local.credentialIdentity === undefined) diagnosticsCache.delete(key);
+    local.credentialIdentity = identity;
+    if (identity !== null) return identity;
+
+    // No account identifier is available. Share only this probe, never a five-minute
+    // folder-wide identity (even a null store identity reuses rows in memory).
+    local.opaqueProbeId ??= randomUUID();
+    return marker(local.opaqueProbeId);
+  });
 }
 
 /**
  * Who Claude is signed in as: every OpenCode login when there are some, since only they are
- * checked then; else the Claude CLI's credentials.
+ * checked then; else the Claude CLI's credentials (including configured Claude Agent folders).
  */
 export async function anthropicLoginsIdentity(
   logins: readonly AnthropicLogin[],
-  options: AnthropicProbeOptions = {},
+  options: AnthropicProbeOptions & { configDirs?: ReadonlyArray<string | undefined> } = {},
 ): Promise<ResolvedAuthIdentity | null> {
   if (logins.length > 0) {
     return loginListIdentity(
@@ -1107,23 +1292,16 @@ export async function anthropicLoginsIdentity(
     );
   }
 
-  let localDiagnostics: AnthropicLocalDiagnostics;
-  try {
-    localDiagnostics = await getCachedAnthropicLocalDiagnostics(options.binaryPath);
-  } catch {
-    return null;
-  }
-  // Claude CLI quota does not expose an account identity. Keep that winning
-  // path process-local rather than risking reuse after a CLI account switch.
-  if (localDiagnostics.localQuota || localDiagnostics.authStatus !== "authenticated") return null;
+  // Without configured folders the standalone CLI has no persistable account for opaque quota.
+  const dirs = options.configDirs ?? [];
+  if (dirs.length <= 1) return claudeFolderIdentity(dirs[0], options);
 
-  const claudeCredentials = await readClaudeOAuthAccessToken();
-  return claudeCredentials.state === "configured"
-    ? deriveResolvedAuthIdentity({
-        providerId: "anthropic:claude-credentials",
-        principal: { kind: "credential", value: claudeCredentials.accessToken },
-      })
-    : null;
+  const identities = await Promise.all(dirs.map((dir) => claudeFolderIdentity(dir, options)));
+  if (!identities.every((identity) => identity !== null)) return null;
+  return composeResolvedAuthIdentities({
+    providerId: "anthropic:claude-agent-folders",
+    identities,
+  });
 }
 
 export { parseOAuthUsageResponse, parseUsageResponse };

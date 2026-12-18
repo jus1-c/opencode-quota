@@ -17,7 +17,7 @@
  * theme (`style.ts`), a "#rrggbb" stays fixed, and "bar" takes the row's level color.
  */
 import type { QuotaSnapshot, Words } from "../core/types.js";
-import type { Settings } from "../settings/schema.js";
+import { ROLE_THEME, type SurfaceSettings } from "../settings/display.js";
 import {
   barLevel,
   type Level,
@@ -32,15 +32,16 @@ import {
   retainedStatusBalance,
   rowFacts,
 } from "../view/row-facts.js";
-import { type Group, pickRow, statusGroups, visibleGroups, windowFor } from "../view/select.js";
 import {
-  type ColorRole,
-  lineText,
-  lowCacheLine,
-  type Segment,
-  type ToastInput,
-} from "../view/text.js";
-import { ROLE_THEME } from "./surface-settings.js";
+  compactName,
+  isCurrentGroup,
+  type Group,
+  pickRow,
+  statusGroups,
+  visibleGroups,
+  windowFor,
+} from "../view/select.js";
+import { type ColorRole, lineText, lowCacheLine, type ToastInput } from "../view/text.js";
 
 export type SurfaceRow = RowFacts & {
   /** The bar's level; undefined for a row without a percent. */
@@ -67,7 +68,7 @@ export type SurfaceGroup = {
 };
 
 /** What a surface's rows take from the settings: their colors, the bar shape, and the words. */
-export type RowSettings = Pick<Settings, "colors" | "layout" | "words">;
+export type RowSettings = Pick<SurfaceSettings, "colors" | "layout" | "words">;
 
 /**
  * Where a row's bar fills to and where its even-use mark sits, in percent of the bar's width:
@@ -99,7 +100,7 @@ const LOW_CACHE_WIDTH = 48;
 
 /** How the always-on surfaces show rows, as `view/text.ts` shows them in the TUI. */
 function alwaysOnPlace(
-  settings: Pick<Settings, "words" | "layout">,
+  settings: Pick<SurfaceSettings, "words" | "layout">,
   nowMs: number,
   percent: Place["percent"],
   pace: Place["pace"],
@@ -115,7 +116,7 @@ function alwaysOnPlace(
   };
 }
 
-function surfaceRow(settings: Pick<Settings, "colors">, facts: RowFacts): SurfaceRow {
+function surfaceRow(settings: Pick<SurfaceSettings, "colors">, facts: RowFacts): SurfaceRow {
   if (facts.percent === undefined) return facts;
   return { ...facts, level: barLevel(settings.colors, facts.percent, facts.paceLevel) };
 }
@@ -129,7 +130,7 @@ function surfaceGroup(groups: Group[], group: Group, nowMs: number): Omit<Surfac
     id: group.id,
     providerId: group.providerId,
     name: group.name,
-    title: accounts > 1 ? group.title : group.name,
+    title: accounts > 1 ? group.title : compactName(group),
     ...(group.account === undefined ? {} : { account: group.account }),
     ...(error === undefined ? {} : { error }),
     unchecked: group.unchecked,
@@ -137,7 +138,11 @@ function surfaceGroup(groups: Group[], group: Group, nowMs: number): Omit<Surfac
 }
 
 /** The open Quota panel: the sidebar's providers and rows, then the session's tokens. */
-export function panelView(snapshot: QuotaSnapshot, settings: Settings, nowMs: number): PanelView {
+export function panelView(
+  snapshot: QuotaSnapshot,
+  settings: SurfaceSettings,
+  nowMs: number,
+): PanelView {
   const place = alwaysOnPlace(
     settings,
     nowMs,
@@ -183,7 +188,7 @@ export function toastView(input: ToastInput): PanelView {
  */
 export function pickedGroups(
   snapshot: QuotaSnapshot,
-  settings: Settings,
+  settings: SurfaceSettings,
   surface: "collapsed" | "statusLine",
   nowMs: number,
   place: Partial<Pick<Place, "percent" | "pace">> = {},
@@ -220,14 +225,14 @@ export function providerCounts(groups: readonly PickedGroup[]): {
  */
 export function currentModelPick(
   snapshot: QuotaSnapshot,
-  settings: Settings,
+  settings: SurfaceSettings,
   nowMs: number,
 ): PickedGroup | undefined {
   const current = snapshot.currentModelProviderIds;
   if (!current || current.length === 0) return undefined;
   const place = { percent: "words", pace: "all" } as const;
   return pickedGroups(snapshot, settings, "statusLine", nowMs, place).find((group) =>
-    current.includes(group.providerId),
+    isCurrentGroup(snapshot, group),
   );
 }
 
@@ -255,7 +260,7 @@ export function pickedText(group: PickedGroup, unchecked: string, withName = fal
  * on screen. The TUI's `statusLine.withSidebar` does not apply here.
  */
 export function statusStripShows(
-  settings: Settings,
+  settings: SurfaceSettings,
   where: { home: boolean; panelOnScreen: boolean },
 ): boolean {
   if (where.home) return settings.statusLine.home;
@@ -264,7 +269,7 @@ export function statusStripShows(
 }
 
 /** The pill above the message box shows: the status line is on and `statusLine.composerPill` is. */
-export function composerPillShows(settings: Settings): boolean {
+export function composerPillShows(settings: SurfaceSettings): boolean {
   return settings.statusLine.show && settings.statusLine.composerPill;
 }
 
@@ -335,50 +340,45 @@ export function groupTone(group: PickedGroup): "success" | "warning" | "danger" 
   return group.error !== undefined ? "danger" : levelTone(group.row?.level);
 }
 
-type ColorChoice = NonNullable<Settings["colors"]["good"]>;
-type NamedColor = Exclude<(typeof ROLE_THEME)[ColorRole], "bar">;
-
 const HEX = /^#[0-9a-f]{6}$/iu;
 
-function namedCss(name: NamedColor): string {
-  return `var(--oq-n-${name})`;
+/** Resolve fixed colors and bar aliases before the host maps a name to its theme. */
+export function surfaceColor(
+  settings: Pick<SurfaceSettings, "colors">,
+  role: ColorRole | "bar",
+  percent = 100,
+  paceLevel?: Level,
+): string {
+  const choice = role === "bar" ? "bar" : (settings.colors[role] ?? ROLE_THEME[role]);
+  if (choice === "bar") {
+    const level = barLevel(settings.colors, percent, paceLevel);
+    const fixed = settings.colors[level];
+    return !fixed || fixed === "bar" || (fixed.startsWith("#") && !HEX.test(fixed))
+      ? ROLE_THEME[level]
+      : fixed;
+  }
+  return choice.startsWith("#") && !HEX.test(choice) ? "text" : choice;
 }
 
-/** A fixed choice ("bar" is not one: the level roles can't follow themselves). */
-function fixedCss(choice: ColorChoice, fallback: NamedColor): string {
-  if (choice === "bar") return namedCss(fallback);
-  if (choice.startsWith("#")) return HEX.test(choice) ? choice : namedCss(fallback);
-  return namedCss(choice as NamedColor);
-}
-
-function choiceFor(settings: Pick<Settings, "colors">, role: ColorRole): ColorChoice {
-  return settings.colors[role] ?? ROLE_THEME[role];
+function css(color: string): string {
+  return color.startsWith("#") ? color : `var(--oq-n-${color})`;
 }
 
 /** The bar color for a percent left, by the row's pace when the bar colors follow pace. */
 export function levelCss(
-  settings: Pick<Settings, "colors">,
+  settings: Pick<SurfaceSettings, "colors">,
   percent: number,
   paceLevel?: Level,
 ): string {
-  const role = barLevel(settings.colors, percent, paceLevel);
-  return fixedCss(choiceFor(settings, role), ROLE_THEME[role] as NamedColor);
+  return css(surfaceColor(settings, "bar", percent, paceLevel));
 }
 
 /** A role's color. A role set to "bar" takes the level color of the row's percent. */
 export function roleCss(
-  settings: Pick<Settings, "colors">,
+  settings: Pick<SurfaceSettings, "colors">,
   role: ColorRole,
   percent = 100,
   paceLevel?: Level,
 ): string {
-  const choice = choiceFor(settings, role);
-  return choice === "bar" ? levelCss(settings, percent, paceLevel) : fixedCss(choice, "text");
-}
-
-/** The color of one line segment of the bottom strip. */
-export function segmentCss(settings: Settings, segment: Segment): string {
-  return segment.role === "bar"
-    ? levelCss(settings, segment.percent ?? 100, segment.paceLevel)
-    : roleCss(settings, segment.role, segment.percent, segment.paceLevel);
+  return css(surfaceColor(settings, role, percent, paceLevel));
 }

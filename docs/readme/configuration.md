@@ -2,7 +2,7 @@
 
 # Configuration
 
-Most people need no settings. To change one, open `/quota_settings` in the TUI: every setting is a line there, with its values. In OpenCode Desktop (`2.2.0+`, experimental), the Quota page in OpenCode's settings edits the same file.
+Open **Settings → Quota** in OpenCode Desktop or `/quota_settings` in the TUI. Both use the same settings file.
 
 ## Where settings live
 
@@ -41,7 +41,11 @@ Nest the keys in the file:
 - **Status line:** under the message box when no sidebar panel with quota is on screen. **Next to the sidebar** on its page shows it there too.
 - **Toasts:** after compaction, when every provider fails, and after a reply once a shown limit is getting low.
 
-OpenCode Desktop (`2.2.0+`, experimental) shows the same settings in its own places: `sidebar` in a pinned Quota side tab, `collapsed` in a titlebar pill (and in the Quota side tab when folded), `statusLine` in a strip at the bottom of the window and a pill above the message box (the strip also shows while the Quota tab does; `statusLine.withSidePanel: false` hides it then; `statusLine.composerPill: false` hides only the pill), and `toast` in its toasts, with the Quota side tab's rows and bars (`toast.layout` doesn't apply there; a reset notice is a sentence). Web has none of these; there `/quota`, `/quota_usage` and `/quota_status` post a report in the chat.
+In OpenCode Desktop (`2.6.0+`, experimental), the command palette opens **Quota** on **Limits**, **Quota Usage** on **Cost**, and **Quota Settings** on the settings page. **Cost** and **Tokens** show daily charts and breakdowns by model, provider or day. Choose a date range for all sessions, or count a whole session with or without its subagents. Select a model for its cache hit rate and price per million tokens.
+
+Desktop previews display edits as you make them. **Save** writes your changes, **Discard** asks for confirmation and **Reset section** restores defaults while keeping custom row names. **Plugin** switches save immediately. The **Providers** section lists provider switches and shows where each custom provider sends its requests.
+
+Desktop shows `sidebar` in the Quota side panel, `collapsed` in a titlebar pill (and in the Quota side tab when folded), `statusLine` in a strip at the bottom of the window and a pill above the message box (the strip also shows while the Quota tab does; `statusLine.withSidePanel: false` hides it then; `statusLine.composerPill: false` hides only the pill), and `toast` in its notifications. Web has none of these; there `/quota`, `/quota_usage` and `/quota_status` post a report in the chat.
 
 ## All settings
 
@@ -119,11 +123,15 @@ Every place follows these, so in the TUI they are on **Layout → All places**. 
 | `providers.cursor.includedApiUsd` | `null` | Positive monthly USD amount, used instead of the plan's. |
 | `providers.cursor.billingCycleStartDay` | `null` | The day of the month your Cursor bill renews, 1–28. Unset uses the calendar month. |
 | `providers.opencode.monthlyLimitUsd` | `null` | Positive monthly USD amount, used instead of the Console's budget or credit limit. |
-| `providers.checking.minIntervalMs` | `300000` | Positive milliseconds between provider checks. |
+| `providers.openai.codexCliSource` | `false` | For **Sign in with ChatGPT**, read [Codex CLI quota](providers.md#openai-and-xai) from the CLI sign-in. With multiple OpenAI logins the account IDs must match. Off never reads the CLI file. |
+| `providers.checking.minIntervalMs` | `300000` | Positive milliseconds between polls. A model turn can trigger a check after 30 seconds. [Anthropic](providers.md#anthropic-claude) waits at least 5 minutes or the configured interval, whichever is longer. OpenCode processes sharing a snapshot count from the last check of the same saved login. |
 | `providers.checking.requestTimeoutMs` | unset | Positive milliseconds, for every provider. Unset, each uses its own: `5000`, except OpenCode Zen and Xiaomi MiMo `10000`, the Alibaba Coding Plan and Token Plan `10000` for the local CLI they run, and Google AGY and Gemini CLI `8000` to sign in and `6000` for the quota. xAI's plan-label lookup waits at most `2000`. |
 | `providers.checking.waitForQuotaReset` | `true` | On a model limit error, wait until 1 minute after the earliest used-up window resets, at most 5 hours. `false` keeps normal retry timing. |
 | `providers.pricing.source` | `"auto"` | `auto`, `bundled`, `runtime`. |
 | `providers.pricing.autoRefreshDays` | `7` | Whole number of days, at least 1. |
+| `providers.pricing.refreshConnectedProviders` | `false` | Include connected providers in Usage pricing. Quota downloads the public models.dev catalog and matches names locally. Explicit OpenCode prices win. Missing prices wait until the next refresh or manual download. The built-in list stays unchanged. |
+
+Usage applies the current project's local OpenCode prices (`providers.<provider>.models.<model>.cost` in `opencode.json` or `opencode.jsonc`) to all displayed history before automatic matching, including cache rates, zero prices and context tiers. Cursor estimates and local budgets keep their automatic prices.
 
 ### System
 

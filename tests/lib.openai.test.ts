@@ -28,7 +28,9 @@ import {
   bindCredentialSource,
   clearCredentialRowCacheForTests,
   type CredentialRow,
+  notifyCredentialsChanged,
 } from "../src/lib/opencode-auth.js";
+import { createFakeIntegration, type FakeCredential } from "./helpers/fake-integration.js";
 
 const POSIX_IDENTITY_STORAGE = process.platform !== "win32" && typeof process.getuid === "function";
 const LOGIN: OpenAIOAuthLogin = { state: "configured", sourceKey: "openai", accessToken: "a.b.c" };
@@ -224,6 +226,75 @@ describe("OpenAI login identity", () => {
   });
 });
 
+describe("OpenAI registration filtering", () => {
+  function oauthCred(integrationId: string, id: string, registered: boolean): FakeCredential {
+    return {
+      integrationId,
+      id,
+      label: "default",
+      registered,
+      method: "oauth",
+      value: { type: "oauth", access: `${id}-access`, refresh: `${id}-refresh`, expires: 10 },
+    };
+  }
+
+  async function withRealIntegration<T>(
+    credentials: FakeCredential[],
+    run: (integration: ReturnType<typeof createFakeIntegration>) => Promise<T>,
+  ): Promise<T> {
+    const actual = await vi.importActual<typeof import("../src/lib/opencode-auth.js")>(
+      "../src/lib/opencode-auth.js",
+    );
+    mocks.readCredentialRows.mockImplementation(actual.readCredentialRows);
+    const integration = createFakeIntegration(credentials);
+    const unbind = actual.bindCredentialSource(
+      actual.createIntegrationCredentialSource(integration as never),
+    );
+    actual.notifyCredentialsChanged();
+    clearCredentialRowCacheForTests();
+    try {
+      return await run(integration);
+    } finally {
+      unbind();
+      actual.notifyCredentialsChanged();
+      notifyCredentialsChanged();
+      clearCredentialRowCacheForTests();
+    }
+  }
+
+  it("drops an unregistered codex OAuth login while keeping registered logins and logins when list() throws", async () => {
+    await withRealIntegration([oauthCred("codex", "cred_stranded", false)], async () => {
+      await expect(readOpenAILogins()).resolves.toEqual([]);
+      await expect(readOpenAIAuthCached()).resolves.toEqual({ state: "none" });
+    });
+
+    await withRealIntegration(
+      [oauthCred("codex", "cred_stranded", false), oauthCred("openai", "cred_active", true)],
+      async () => {
+        const logins = await readOpenAILogins();
+        expect(logins.map((login) => login.row.id)).toEqual(["cred_active"]);
+        await expect(readOpenAIAuthCached()).resolves.toMatchObject({
+          state: "configured",
+          sourceKey: "openai",
+          accessToken: "cred_active-access",
+        });
+      },
+    );
+
+    await withRealIntegration([oauthCred("codex", "cred_unknown", false)], async (integration) => {
+      integration.list.mockRejectedValue(new Error("list failed"));
+      const logins = await readOpenAILogins();
+      expect(logins.map((login) => login.row.id)).toEqual(["cred_unknown"]);
+      expect(logins[0]?.row).not.toHaveProperty("registered");
+      await expect(readOpenAIAuthCached()).resolves.toMatchObject({
+        state: "configured",
+        sourceKey: "codex",
+        accessToken: "cred_unknown-access",
+      });
+    });
+  });
+});
+
 describe("queryOpenAIQuota", () => {
   it.each([
     [
@@ -317,6 +388,37 @@ describe("queryOpenAIQuota", () => {
       usage: businessTeamMonthlyUsage,
       label: "OpenAI (Business)",
       windows: { monthly: BUSINESS_MONTHLY },
+    },
+    {
+      name: "classifies an exact 30-day window as monthly and ignores a near miss",
+      usage: {
+        plan_type: "pro",
+        rate_limit: {
+          primary_window: rateWindow(25, 2_592_000, { reset_after_seconds: 60 }),
+          secondary_window: rateWindow(10, 2_592_001, { reset_after_seconds: 60 }),
+        },
+      },
+      label: "OpenAI (Pro)",
+      windows: {
+        monthly: {
+          percentRemaining: 75,
+          resetTimeIso: "2026-01-01T00:01:00.000Z",
+          fixedWindow: { startedAtIso: "2025-12-02T00:01:00.000Z" },
+        },
+      },
+    },
+    {
+      name: "omits conflicting monthly windows of different supported durations",
+      usage: {
+        plan_type: "pro",
+        rate_limit: {
+          primary_window: rateWindow(25, 2_592_000, { reset_after_seconds: 60 }),
+          secondary_window: rateWindow(10, 2_628_000, { reset_after_seconds: 60 }),
+        },
+        code_review_rate_limit: { primary_window: { used_percent: 5, reset_after_seconds: 60 } },
+      },
+      label: "OpenAI (Pro)",
+      windows: { codeReview: { percentRemaining: 95, resetTimeIso: "2026-01-01T00:01:00.000Z" } },
     },
     {
       name: "parses the sanitized Business individual spend limit as monthly quota",

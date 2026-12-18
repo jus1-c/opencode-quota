@@ -2,7 +2,7 @@
 
 # Providers
 
-Jump to: [Pre-configured providers](#pre-configured-providers) · [Custom providers](#custom-providers) · [API keys](#api-keys) · [Setup notes](#provider-setup-notes)
+Jump to: [Pre-configured providers](#pre-configured-providers) · [External sources](#external-sources) · [Custom providers](#custom-providers) · [API keys](#api-keys) · [Setup notes](#provider-setup-notes)
 
 ## Pre-configured providers
 
@@ -24,6 +24,7 @@ Most providers work automatically. `Automatic` means OpenCode Quota reuses the l
 | Cursor             | [Needs setup](#cursor)                 | Local estimate     | Budget and spend   |
 | GitHub Copilot     | Automatic                              | Remote API         | Budget and usage   |
 | Google AGY         | [Needs setup](#google-agy-quick-setup) | Remote API         | Quota              |
+| Google AGY (ACP)   | [Needs setup](#google-agy-acp)         | Local CLI          | Quota              |
 | Ollama Cloud       | Automatic                              | Remote API         | Quota and balance  |
 | OpenAI             | Automatic                              | Remote API         | Quota and credits  |
 | OpenCode Go        | Automatic                              | Remote API         | Quota              |
@@ -45,6 +46,7 @@ Most providers work automatically. `Automatic` means OpenCode Quota reuses the l
 | Gemini CLI              | [Needs setup](#gemini-cli)             | Remote API         | Quota              |
 | GitHub Copilot          | [Needs setup](#github-copilot)         | Remote API         | Budget and usage   |
 | Google AGY              | [Needs setup](#google-agy-quick-setup) | Remote API         | Quota              |
+| Google AGY (ACP)        | [Needs setup](#google-agy-acp)         | Local CLI          | Quota              |
 | OpenAI                  | Automatic                              | Remote API         | Quota and credits  |
 | OpenCode Zen            | Automatic                              | Remote API         | Budget and balance |
 | OpenRouter              | Automatic                              | Remote API         | Budget and spend   |
@@ -84,11 +86,22 @@ These tables show which plans a vendor sells. Except for Copilot organization/en
 | Kimi Code (CN)           | Automatic                          | Remote API   | Quota   |
 | MiniMax Token Plan       | Automatic                          | Remote API   | Quota   |
 | MiniMax Token Plan (CN)  | Automatic                          | Remote API   | Quota   |
+| Z.ai Coding Plan         | Automatic                          | Remote API   | Quota   |
 | Zhipu Coding Plan        | Automatic                          | Remote API   | Quota   |
 
 Except for Alibaba Token Plan, which reports one Credits row per team seat, these show only your own member API key's usage, not the whole organization's.
 
 </details>
+
+## External sources
+
+If another plugin or tool already knows your quota, have it write a version 1 JSON file in the `sources/` folder beside `snapshot-v6.json`. OpenCode Quota picks it up automatically. See the [file format](external-integration.md#source-format-version-1) and [copy-paste examples for Claude Code, Junie and Devin](external-integration.md#example-files).
+
+For example, `claude-code.json` can show Claude Code (Work) and Claude Code (Home) independently of the built-in Anthropic provider. `junie.json` can show a balance with no account label. Check a source with `opencode-quota status --provider ext-junie`. To disable Junie, merge the following into [settings.jsonc](configuration.md#where-settings-live). Use `"external"` in place of `"ext-junie"` to disable all external sources.
+
+```json
+{ "providers": { "off": ["ext-junie"] } }
+```
 
 ## Custom providers
 
@@ -103,9 +116,9 @@ The agent saves the provider switched off: until you switch it on, it is never f
 To write one yourself, add it to `providers.custom` in `settings.jsonc` ([where](configuration.md#where-settings-live)); `/quota_status` checks it with the plugin's own validator.
 
 - **Identity:** `id` is the stable identity; add `providerId` only when it differs. A definition is on unless it has `"enabled": false`. Definitions keep file order, and `custom` in `providers.off` skips them all.
-- **Credentials:** the variable named by `apiKeyEnv`, then `provider.<providerId>.options.apiKey` in the [OpenCode config files](troubleshooting.md#opencode-config-files) (no `{env:…}` unless it names `apiKeyEnv`), then an API-key login saved in OpenCode 2 (`opencode.db`) for that provider id.
+- **Credentials:** an API-key login saved in OpenCode 2 (`opencode.db`) for that provider id (the active login OpenCode uses), then the variable named by `apiKeyEnv`, then `provider.<providerId>.options.apiKey` in the [OpenCode config files](troubleshooting.md#opencode-config-files) (no `{env:…}` unless it names `apiKeyEnv`).
 - **Models:** `modelIds` only limits `words.onlyCurrentModel` and which requests a local estimate counts. Use exact, case-sensitive model ids without the provider prefix, or leave it out to cover every model of that provider.
-- **Check interval:** optional `minIntervalMs` is a positive whole number of milliseconds between automatic checks of this definition in each running OpenCode (for example `600000` for ten minutes); skipped checks keep the last rows and error. Manual refresh and `/quota_status` check immediately.
+- **Check interval:** optional `minIntervalMs` is a positive whole number of milliseconds between automatic checks of this definition (for example `600000` for ten minutes). OpenCode processes sharing a snapshot count from the last check of the same saved login. Skipped checks keep the last rows and error. Manual refresh and `/quota_status` check immediately.
 - **Local estimate:** 1–16 windows; `utc-day` resets at UTC midnight, `rolling` uses `durationMinutes` (up to 366 days). Every window needs `requestLimit`; `usdBudget` is optional. Each check counts the completed requests in OpenCode's own messages; nothing else is stored.
 - **Local estimate prices:** the automatic match comes first (models.dev, and Cursor's own prices for Auto, Composer and Grok); `pricingModelMap` is used only where it finds none and cannot override a successful automatic match. If any request cannot be priced, the request counts stay and the budget percentage is reported unavailable.
 - **Not accepted:** scripts, methods, custom headers, templates, executable mappings, regular expressions, JSONPath, and automatic endpoint discovery.
@@ -284,7 +297,7 @@ For `metric.type: "value"`:
 
 Pair denominators (`limit` and pair-form `budget`) must be greater than zero. Remaining values cannot exceed their denominator; used and spend may exceed it, so the calculated remaining percentage may be negative. A direct remaining percentage may be negative but cannot exceed 100; a direct used percentage must be non-negative and may exceed 100. Values are never clamped.
 
-`unit` and `unitPosition` must appear together. Units are forbidden for `percentage` and `status`, and show only on `value` rows: prefix like `€2`, suffix like `2 tokens`. A value with unit `$` or `USD` (in any case, such as `usd`) is money and shows like built-in money, `$1,234.57` or `-$3.50`, in either position. Other values show at most 15 significant digits, so `0.7` with `divideBy: 100` shows as `0.007`.
+`unit` and `unitPosition` must appear together. Units are forbidden for `percentage` and `status`, and show only on `value` rows: prefix like `€2`, suffix like `2 tokens`. A value with unit `$` or `USD` (in any case, such as `usd`) is money and shows like built-in money, `$1,234.57` or `-$3.50`, in either position. Other recognized three-letter currency codes also use the built-in money format in either position, so `485.401875` with unit `RUB` shows as `485.40 RUB`. Other values show at most 15 significant digits, so `0.7` with `divideBy: 100` shows as `0.007`.
 
 **Never put secrets in adapter display configuration.** Static `name`, `label`, and `unit` fields and every `literal` can appear in written configuration, cache identity, rendered quota rows, or exports.
 
@@ -294,7 +307,7 @@ OpenCode Quota sends a fixed authenticated `GET` and waits up to `providers.chec
 
 ## API keys
 
-These providers read an API key from, in order: an environment variable, then `provider.<id>.options.apiKey` (or OpenCode 2's native `providers.<id>.settings.apiKey`) in the session's [OpenCode config files](troubleshooting.md#opencode-config-files), then an API-key login, not an OAuth sign-in, saved in OpenCode 2 (`opencode.db`).
+These providers read an API key from, in order: an API-key login, not an OAuth sign-in, saved in OpenCode 2 (`opencode.db`) (the active login OpenCode uses), then an environment variable, then `provider.<id>.options.apiKey` (or OpenCode 2's native `providers.<id>.settings.apiKey`) in the session's [OpenCode config files](troubleshooting.md#opencode-config-files). This is the order OpenCode itself uses: a saved login wins over an environment variable, and the quota plugin shows the account OpenCode is signed in as.
 
 - Config counts as in OpenCode: the highest-ranked file that sets `apiKey` decides, so `""` there (or `null` in the native form) means no key from config, even when a lower file has one. A native `providers.<id>` entry replaces the `provider.<id>` entry with the same id. A `provider.<id>` entry OpenCode 2 drops for a wrong-typed field (such as `"apiKey": null`, or a `baseURL` that is not text) sets nothing, so a lower file's key still counts.
 - A whole value `{env:NAME}` is filled in only when `NAME` is one of that provider's own variables and is set. Other templates, such as `{file:…}`, are not filled in.
@@ -368,7 +381,7 @@ Organization example (for an enterprise, use `"tier": "enterprise"`, add `"enter
 
 ### Anthropic (Claude)
 
-OpenCode's Anthropic login is enough: each `anthropic` login is asked at Anthropic's OAuth usage endpoint (a good reply is reused for up to a minute), and an expired one shows "Sign in again". Claude Code is optional. A placeholder login from an auth plugin such as `@cortexkit/opencode-anthropic-auth` is skipped; quota then needs a Claude Code login. Without an OpenCode Anthropic login, quota comes from Claude Code itself or from Anthropic's usage endpoint with Claude Code's credentials (macOS Keychain, then `~/.claude/.credentials.json`). When Anthropic rejects an OpenCode login, `/quota_status` shows whether Claude Code and its credentials still work. With openchamber's `claude-code` provider or OpenCode's Claude Agent provider (`claude-agent`), quota uses Claude Code's login. To use Claude Code, install it and sign in:
+OpenCode's Anthropic login is enough: each `anthropic` login is asked at Anthropic's OAuth usage endpoint (a good reply is reused for up to a minute), and an expired one shows "Sign in again". Claude Code is optional. A placeholder login from an auth plugin such as `@cortexkit/opencode-anthropic-auth` is skipped; quota then needs a Claude Code login. Without an OpenCode Anthropic login, quota comes from Claude Code itself or from Anthropic's usage endpoint with Claude Code's credentials (macOS Keychain, then `.credentials.json` in `CLAUDE_CONFIG_DIR`, or else in `~/.claude`). When Anthropic rejects an OpenCode login, `/quota_status` shows whether Claude Code and its credentials still work. Openchamber's `claude-code` uses Claude Code's own login. OpenCode's `claude-agent` checks each folder in the provider's or models' `settings.configDir` (a path or list of paths) as a separate account. A model can use `null` or `[]` to select `CLAUDE_CONFIG_DIR` or, when unset, `~/.claude`. With multiple folders, `~/.claude` is labeled `default`. Other labels use the folder name without leading dots, shortened when needed, with parent names or numbers to distinguish duplicates. To use Claude Code, install it and sign in:
 
 ```bash
 claude auth login
@@ -376,6 +389,10 @@ claude auth status
 ```
 
 OpenCode Quota runs `claude` from OpenCode's `PATH`, or else the first working one of `~/.claude/local/claude`, `~/.local/bin/claude`, `/opt/homebrew/bin/claude`, and `/usr/local/bin/claude` (not on Windows). If Claude lives elsewhere, or on Windows when `claude` is not on OpenCode's `PATH`, set `providers.anthropic.binaryPath`. `/quota_status` shows the one it ran as `binary_path`.
+
+To reduce rate limits, automatic checks wait at least **5 minutes** between requests, including after a model turn or a limit error. A longer `providers.checking.minIntervalMs`, a longer wait requested by Anthropic or repeated failures can extend the wait. OpenCode processes sharing a snapshot reuse the same saved login's rows and retry time. When the login can't be saved (including on Windows), only the timing survives a restart.
+
+Manual refresh and `/quota_status` check immediately. The one-minute reply cache and Anthropic's rate limits still apply.
 
 A plan without a weekly limit, such as Enterprise, shows the 5h row and no Weekly row.
 
@@ -393,7 +410,9 @@ Use companion plugin [`cursor-opencode-provider`](https://github.com/oakimov/cur
 
 Restart OpenCode, run `/connect`, choose **Cursor**, then sign in with **Cursor account (browser login)** or paste an **API key** from [cursor.com/settings](https://cursor.com/settings). A `CURSOR_API_KEY` environment variable also works. OpenCode 1 plugins such as `@playwo/opencode-cursor-oauth` and `@rama_nigg/open-cursor` do not run on OpenCode 2; replace them with this entry.
 
-Cursor estimates the current billing cycle from your local OpenCode history, priced like the Usage tab: Auto, Composer, Grok 4.5–4.7, Claude Fable 5.2 and DeepSeek V4.1 Flash at Cursor's own prices, every other model at its models.dev price. These have no price: a request whose prompt passes 200k tokens on Claude Sonnet 4 or Grok 4.7 (Cursor bills those at a higher rate), Gemini 3.6 Flash, GLM 5.3 Flash and the Muse models (Cursor's price is not models.dev's), and any request on `claude-sonnet-4-1m` or the `grok-4.7-1m` and `grok-4.7-500k` models. A cache write costs nothing unless Cursor publishes a cache-write rate for the model, as cursor-opencode-provider bills it.
+Cursor estimates the current billing cycle from local OpenCode history using automatic pricing. Model prices configured in OpenCode apply only to Usage reports. It uses Cursor's own rates for Auto, Composer, Grok 4.5–4.7, Claude Fable 5.2, DeepSeek V4.1 Flash, GPT-5.6 Sol and supported Fast models. Other supported models use models.dev prices. Cache writes cost nothing unless Cursor publishes a rate.
+
+Requests above a model's base pricing limit have no price. The limit counts input and cached tokens and varies by model (100k for Claude Haiku 5.5, 200k for Claude Sonnet 4 and Gemini 3.1 Pro, 256k for Grok 4.7, 272k for tiered GPT models). Gemini 3.6 Flash, GLM 5.3 Flash, Muse, `claude-sonnet-4-1m`, `grok-4.7-1m` and `grok-4.7-500k` also have no price.
 
 - With every request priced and a **Plan** or **Included API budget** set under Cursor on the Providers tab, it shows an **API budget** percentage; without one, **API spend**. With any unpriced request, it shows only **Known API spend**, never a percentage or a total.
 - **Billing day** sets the cycle's first day; unset, the cycle is the local calendar month.
@@ -446,7 +465,9 @@ OpenCode Quota's Google integrations use independent community companion plugins
 
 ### Google AGY
 
-Use companion plugin [`@anthonyhaussman/opencode-agy-auth`](https://github.com/anthonyhaussman/opencode-agy-auth). OpenCode 2 needs its OpenCode 2 build, currently the alpha: `@anthonyhaussman/opencode-agy-auth@alpha`. Add it **before** `@slkiser/opencode-quota` in `opencode.json`, then sign in once and choose **Antigravity CLI (OAuth)**:
+For the current Antigravity CLI companion, use [Google AGY (ACP)](#google-agy-acp). Models under `agy` use the same Google AGY rows and settings as `google-agy`.
+
+For legacy OpenCode sign-ins, use a build of [`@anthonyhaussman/opencode-agy-auth`](https://github.com/anthonyhaussman/opencode-agy-auth) that provides `google-agy` and its OAuth client, such as `1.5.8-alpha.0`. Add the companion **before** `@slkiser/opencode-quota` in `opencode.json`, then choose **Antigravity CLI (OAuth)** when signing in.
 
 ```bash
 opencode auth login google-agy
@@ -455,6 +476,16 @@ opencode auth login google-agy
 - It shows the companion's grouped weekly and five-hour windows for each account. AGY logins copied from OpenCode 1 keep working.
 - Sign-ins made with [`opencode-antigravity-auth`](https://github.com/NoeFabris/opencode-antigravity-auth) (stored under `google`) show here too, and Gemini CLI skips them. A sign-in copied from OpenCode 1 counts once its account has been in that plugin's `antigravity-accounts.json` while OpenCode runs. The companion above is still needed for its OAuth client.
 - If the login has no project id, set `OPENCODE_AGY_PROJECT_ID`, or `providers.google-agy.settings.projectId` in [OpenCode config](troubleshooting.md#opencode-config-files) (the OpenCode 1 form `provider.google-agy.options.projectId` also works).
+
+<a id="google-agy-acp"></a>
+
+### Google AGY (ACP)
+
+Sign in with Google in the Antigravity CLI (`agy`). With [`@anthonyhaussman/opencode-agy-auth`](https://github.com/anthonyhaussman/opencode-agy-auth) on OpenCode 2.4 or later, run `opencode auth login google-agy-acp` and choose **Google login**. OpenCode Quota checks the CLI account automatically when OpenCode lists `google-agy-acp`.
+
+- **CLI only** — Set `OPENCODE_QUOTA_AGY_CLI=1` in the [OpenCode service environment](troubleshooting.md#service-environment) to show these rows without the companion when legacy Google AGY sign-in is unavailable. The fallback is off by default.
+- Put `agy` on the service `PATH` (on Windows, `%LOCALAPPDATA%\agy\bin\agy.exe` and `%USERPROFILE%\.local\bin\agy.exe` are also checked) or set `OPENCODE_AGY_PATH` to its absolute executable path outside the project (`.exe` on Windows). Restart OpenCode after changing the environment.
+- OpenCode Quota runs `agy usage --json` ([available since 1.5.22](https://antigravity.google/docs/cli/commands/usage/)) and falls back to `agy -p /usage --output-format json` on older CLI versions. Weekly and five-hour limits belong to the CLI login, which can differ from an OpenCode API key or Vertex AI account. Quota keeps these rows in memory only.
 
 <a id="gemini-cli"></a>
 
@@ -488,8 +519,8 @@ Shows your account balance: one **Total balance** row per currency, never added 
 
 Each regional plan has its own key and host. A key is sent only to its own host, and a failed request is never retried on the other one.
 
-- **Kimi Code (Global)** uses `api.kimi.ai`. Key order: `KIMI_GLOBAL_API_KEY` → `provider.kimi-code-plan-global.options.apiKey` in OpenCode config → `kimi-code-plan-global` API-key login saved in OpenCode 2.
-- **Kimi Code (CN)** uses `api.kimi.com`. Key order: `KIMI_CN_API_KEY` → `KIMI_API_KEY` → `KIMI_CODE_API_KEY` → OpenCode config under `kimi-code-plan-cn`, `kimi-for-coding`, `kimi-code`, or `kimi` → an API-key login saved in OpenCode 2 under those same ids. The legacy ids `kimi-for-coding`, `kimi-code`, and `kimi` belong to the CN plan.
+- **Kimi Code (Global)** uses `api.kimi.ai`. Key order: `kimi-code-plan-global` API-key login saved in OpenCode 2 → `KIMI_GLOBAL_API_KEY` → `provider.kimi-code-plan-global.options.apiKey` in OpenCode config.
+- **Kimi Code (CN)** uses `api.kimi.com`. Key order: an API-key login saved in OpenCode 2 under `kimi-code-plan-cn`, `kimi-for-coding`, `kimi-code`, or `kimi` → `KIMI_CN_API_KEY` → `KIMI_API_KEY` → `KIMI_CODE_API_KEY` → OpenCode config under those same ids. The legacy ids `kimi-for-coding`, `kimi-code`, and `kimi` belong to the CN plan.
 
 <a id="xiaomi-mimo"></a>
 
@@ -500,25 +531,26 @@ Reads the signed-in dashboard API: a **Monthly quota** of tokens and the account
 Use exactly one trusted credential source. The environment variable wins:
 
 ```bash
-export MIMO_USAGE_COOKIE='api-platform_serviceToken=...; userId=...'
+export MIMO_USAGE_COOKIE='mimo-mi-st_serviceToken=...; userId=...'
 ```
 
 Or create the user/global file `opencode-quota/mimo.json` (usually `~/.config/opencode/opencode-quota/mimo.json`), never in a repository:
 
 ```json
 {
-  "cookie": "api-platform_serviceToken=...; userId=..."
+  "cookie": "mimo-mi-st_serviceToken=...; userId=..."
 }
 ```
 
 To copy the cookie:
 
-1. Sign in at `platform.xiaomimimo.com`.
+1. Sign in at [Xiaomi MiMo](https://mimo.mi.com/platform).
 2. Open the browser Developer Tools, then **Network**.
-3. Refresh the dashboard and select the `/api/v1/balance` request.
+3. Refresh the dashboard and select the `/platform/api/v1/balance` request.
 4. Copy its **Request Headers → Cookie** value into the variable or file above.
 
-- `api-platform_serviceToken` and `userId` are required; every cookie but those and `api-platform_ph` and `api-platform_slh` is removed before requests. The value may start with `Cookie:`; line breaks are rejected.
+- Include `userId` and `mimo-mi-st_serviceToken`. Only these and the optional `mimo-mi-st_ph` and `mimo-mi-st_slh` cookies are sent. Older sessions can use the `api-platform_` prefix for all three session cookies.
+- The value may start with `Cookie:`. Line breaks, duplicate session cookies and mixed prefixes are rejected.
 - An invalid variable or a higher-priority `mimo.json` blocks lower-priority sources instead of falling back.
 
 <a id="ollama-cloud"></a>
@@ -531,8 +563,12 @@ Create an Ollama API key, then set `OLLAMA_API_KEY` (or see [API keys](#api-keys
 
 ### OpenAI and xAI
 
-- **OpenAI:** ChatGPT quota needs a Codex login: `/connect` → OpenAI → **Codex browser (legacy)** or **Codex device code (legacy)**. OpenAI rejects **Sign in with ChatGPT** logins on ChatGPT's usage endpoint, so they show "ChatGPT quota unavailable for Sign in with ChatGPT", and stored API keys show "ChatGPT quota unavailable for API key", both without a ChatGPT request.
-- **Codex credits:** the existing OpenAI usage request also supplies `openai.codex_credits`; no extra login or request is needed. Decimal balances stay exact, including fractions in the sidebar, toasts and status line (`1,250.5`). The row shows only when OpenAI reports credits for the account: unlimited shows **Unlimited credits**, a malformed balance shows **No data**, and only an explicit zero shows zero. Credits accompany the selected OpenAI window in the status line; **one** detail shows the first item. Normal row hiding, renaming, ordering and paging settings apply. Failed refreshes keep the last balance with a warning.
+- **OpenAI** shows ChatGPT quota with a Codex login. In `/connect` → OpenAI, choose **Codex browser (legacy)** or **Codex device code (legacy)**. Stored API keys show "ChatGPT quota unavailable for API key". OpenAI rejects **Sign in with ChatGPT** tokens on its usage endpoint, so those logins show "ChatGPT quota unavailable for Sign in with ChatGPT" by default.
+- **Sign in with ChatGPT and Codex CLI** — Switch on **Codex CLI quota** under OpenAI in the TUI's Providers tab or **OpenAI Codex CLI quota** under **Settings → Quota → Providers → OpenAI** in Desktop (`providers.openai.codexCliSource`). OpenCode Quota reads the CLI's `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) and uses its access token only to check ChatGPT quota. OpenCode Quota never writes or renews that sign-in. With the switch off, the file is never read and `/quota_status` shows `codex_cli_state: off` for a Sign in with ChatGPT login.
+  - When both account IDs match (`same`), the rows name the source, for example **OpenAI (Codex CLI, Plus)**. The compact status line shows **Codex CLI**. A different account (`different`) gets no CLI quota. Run `codex login` to switch accounts.
+  - If either account ID is missing (`unknown`), the CLI quota appears only for a single **Sign in with ChatGPT** login, under the CLI name without the OpenCode alias. With multiple OpenAI logins, including inactive logins and API keys, only verified matches get CLI quota. An API key never uses the CLI.
+  - `/quota_status` shows the file label, state, account comparison for the first **Sign in with ChatGPT** login (active first), and expiry when known. A missing file shows `codex_cli_state: missing`. If the sign-in changes during a check, refresh quota to check the new sign-in. Run `codex login` if the CLI sign-in is missing, expired or rejected.
+- **Codex credits:** the existing OpenAI usage request also supplies `openai.codex_credits`; no extra login or request is needed. The reported balance keeps its full precision; displays round it to two decimal places (`1,250.50`). A positive balance that rounds to zero shows `<0.01`. The row shows only when OpenAI reports credits for the account: unlimited shows **Unlimited credits**, a malformed balance shows **No data**, and only an explicit zero shows zero. Credits accompany the selected OpenAI window in the status line; **one** detail shows the first item. Normal row hiding, renaming, ordering and paging settings apply. Failed refreshes keep the last balance with a warning.
 - **xAI:** reads OpenCode's xAI login and shows its Weekly window. A lookup of at most 2 seconds labels the plan xAI Lite, xAI SuperGrok or xAI Heavy; when it fails or the plan is unknown, the label is xAI SuperGrok.
 
 <a id="claude-api"></a>
@@ -580,11 +616,11 @@ If you are signed in to the OpenCode Console in OpenCode 2, Go first asks the Co
 
 API key order:
 
-1. `OPENCODE_API_KEY`
-2. OpenCode config: `provider.opencode-go.options.apiKey`
-3. OpenCode config fallback: `provider.opencode.options.apiKey`
-4. An `opencode-go` API-key login saved in OpenCode 2 (`opencode.db`). `opencode auth login opencode-go` creates it.
-5. A legacy `opencode` API-key login as the final fallback.
+1. An `opencode-go` API-key login saved in OpenCode 2 (`opencode.db`). `opencode auth login opencode-go` creates it.
+2. A legacy `opencode` API-key login, when no `opencode-go` login exists.
+3. `OPENCODE_API_KEY`
+4. OpenCode config: `provider.opencode-go.options.apiKey`
+5. OpenCode config fallback: `provider.opencode.options.apiKey`
 
 - Go shows when OpenCode lists `opencode-go` (an account with Go access) or one of the API keys above is set; a Console sign-in without Go adds no Go line.
 - Go shows **Five-hour**, **Weekly** and **Monthly**; a window the API reports as `rate-limited` shows as 0% left. When the Console reports no Go subscription, no Go rows appear.

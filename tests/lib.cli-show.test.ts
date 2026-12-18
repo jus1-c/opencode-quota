@@ -16,6 +16,7 @@ const { authMocks, mockProviders } = vi.hoisted(() => ({
 }));
 
 vi.mock("../src/lib/anthropic.js", () => ({
+  readAnthropicLogins: vi.fn(async () => []),
   hasAnthropicCredentialsConfigured: vi.fn(async () => authMocks.anthropicConfigured),
 }));
 
@@ -38,7 +39,7 @@ import { snapshotFilePath } from "../src/core/persist.js";
 import { loadProviderSource } from "../src/core/provider-source.js";
 import { createQuotaStore } from "../src/core/store.js";
 import {
-  createCliQuotaClient,
+  createCliProviderIdLoader,
   runCliShowCommand,
   runCliStatusCommand,
 } from "../src/lib/cli-show.js";
@@ -127,27 +128,20 @@ afterEach(() => {
   rmSync(tempDir, { recursive: true, force: true });
 });
 
-describe("createCliQuotaClient", () => {
+describe("createCliProviderIdLoader", () => {
   it("synthesizes offline Kimi runtime ids independently by region", async () => {
     writeFileSync(join(workspaceDir, "opencode.json"), "{}", "utf8");
 
-    const client = () =>
-      createCliQuotaClient({ directory: workspaceDir, anthropicBinaryPath: "claude" });
-    const unauthenticated = await client().config.providers();
-    expect(unauthenticated.data?.providers).toEqual([]);
+    const ids = () =>
+      createCliProviderIdLoader({ directory: workspaceDir, anthropicBinaryPath: "claude" })();
+    expect(await ids()).toEqual([]);
 
     authMocks.anthropicConfigured = true;
     authMocks.kimiCnState = "configured";
-    const cnOnly = await client().config.providers();
-    expect(cnOnly.data?.providers).toEqual([{ id: "anthropic" }, { id: "kimi-code-plan-cn" }]);
+    expect(await ids()).toEqual(["anthropic", "kimi-code-plan-cn"]);
 
     authMocks.kimiGlobalState = "configured";
-    const bothRegions = await client().config.providers();
-    expect(bothRegions.data?.providers).toEqual([
-      { id: "anthropic" },
-      { id: "kimi-code-plan-global" },
-      { id: "kimi-code-plan-cn" },
-    ]);
+    expect(await ids()).toEqual(["anthropic", "kimi-code-plan-global", "kimi-code-plan-cn"]);
   });
 
   it("lists OpenCode Go for a Console sign-in, leaving the plan to Go's Console check", async () => {
@@ -156,13 +150,11 @@ describe("createCliQuotaClient", () => {
     ]);
     const unbind = bindCredentialSource(createSqliteCredentialSource());
     try {
-      const client = createCliQuotaClient({
+      const listProviderIds = createCliProviderIdLoader({
         directory: workspaceDir,
         anthropicBinaryPath: "claude",
       });
-      await expect(client.config.providers()).resolves.toEqual({
-        data: { providers: [{ id: "opencode-go" }] },
-      });
+      await expect(listProviderIds()).resolves.toEqual(["opencode-go"]);
     } finally {
       unbind();
     }
@@ -181,11 +173,29 @@ describe("createCliQuotaClient", () => {
       '{\n  // dot folder\n  "provider": { "zai": {} },\n}\n',
     );
 
-    const client = createCliQuotaClient({ directory: workspaceDir, anthropicBinaryPath: "claude" });
-
-    await expect(client.config.providers()).resolves.toEqual({
-      data: { providers: [{ id: "deepseek" }, { id: "openai" }, { id: "zai" }] },
+    const listProviderIds = createCliProviderIdLoader({
+      directory: workspaceDir,
+      anthropicBinaryPath: "claude",
     });
+
+    await expect(listProviderIds()).resolves.toEqual(["deepseek", "openai", "zai"]);
+  });
+
+  it("keeps configured claude-agent unshadowed by synthetic anthropic in offline CLI discovery", async () => {
+    authMocks.anthropicConfigured = true;
+    writeFileSync(
+      join(workspaceDir, "opencode.jsonc"),
+      JSON.stringify({
+        providers: { "claude-agent": { settings: { configDir: join(tempDir, ".claude-work") } } },
+      }),
+    );
+
+    const listProviderIds = createCliProviderIdLoader({
+      directory: workspaceDir,
+      anthropicBinaryPath: "claude",
+    });
+
+    await expect(listProviderIds()).resolves.toEqual(["claude-agent"]);
   });
 });
 
@@ -350,8 +360,7 @@ describe("runCliShowCommand", () => {
       id: "copilot",
       cachePolicy: { kind: "account-neutral" as const },
       isAvailable: vi.fn(async (ctx: any) => {
-        const response = await ctx.client.config.providers();
-        return response.data.providers.some((item: { id: string }) => item.id === "github-copilot");
+        return (await ctx.resolveRuntimeProviderIds()).has("github-copilot");
       }),
       fetch: vi
         .fn()
@@ -396,7 +405,7 @@ describe("runCliShowCommand", () => {
     const store = createQuotaStore({
       source: () =>
         loadProviderSource({
-          client: { config: { providers: async () => ({ data: { providers: [] } }) } },
+          listProviderIds: async () => [],
           workspaceRoot: workspaceDir,
           locationDirectory: workspaceDir,
           settings: () => loaded,
@@ -488,5 +497,73 @@ describe("runCliStatusCommand", () => {
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("Failed to generate quota status: boom");
     expect(getCredentialSourceDiagnostics().state).toBe("unbound");
+  });
+});
+
+describe("external quota while OpenCode is closed", () => {
+  function publish(id: string, data: unknown) {
+    const dir = join(tempDir, "state", "opencode", "opencode-quota", "sources");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, id + ".json"), JSON.stringify(data));
+  }
+  function balance() {
+    return {
+      version: 1,
+      label: "Junie",
+      updatedAt: new Date().toISOString(),
+      accounts: [
+        {
+          id: "one",
+          rows: [{ id: "credits", label: "Balance", type: "balance", value: "$12.50 left" }],
+        },
+      ],
+    };
+  }
+
+  it("reads live text and user-configured JSON without a saved snapshot, with either id", async () => {
+    publish("junie", balance());
+    publish("other", balance());
+    const text = await run("show", ["--provider", "junie"]);
+    expect(text.stdout).toContain("$12.50 left");
+    const json = await run("show", ["--json", "--provider", "ext-junie"]);
+    expect(Object.keys(JSON.parse(json.stdout).providers)).toEqual(["ext-junie"]);
+    expect(JSON.parse(json.stdout).providers["ext-junie"].entries[0]).toMatchObject({
+      ownership: "user_configured",
+      value: "$12.50 left",
+    });
+    const status = await run("status", ["--json", "--provider", "junie"]);
+    expect(status.code).toBe(0);
+    expect(JSON.parse(status.stdout).liveProbes).toEqual([{ id: "ext-junie", ok: true }]);
+  });
+
+  it("gives built-in names priority and honors individual and global opt-outs", async () => {
+    mockProviders.push(zai());
+    publish("zai", balance());
+    publish("other", balance());
+    expect((await run("show", ["--provider", "zai"])).stdout).not.toContain("Junie");
+    writeSettings({ providers: { off: ["ext-zai"] } });
+    const { stdout } = await run("show", ["--json"]);
+    expect(Object.keys(JSON.parse(stdout).providers)).toEqual(["zai", "ext-other"]);
+    writeSettings({ providers: { off: ["external"] } });
+    expect((await run("show", [])).stdout).not.toContain("Junie");
+    const disabled = await run("status", ["--provider", "ext-zai", "--json"]);
+    expect(JSON.parse(disabled.stdout).providers).toMatchObject([
+      { id: "ext-zai", enabled: false },
+    ]);
+  });
+
+  it("reports expired rows without publishing their text", async () => {
+    publish("junie", { ...balance(), updatedAt: "2001-01-01T00:00:00Z" });
+    const status = await run("status", ["--provider", "ext-junie"]);
+    expect(status.stdout).toContain("expired_rows");
+    expect(status.stdout).not.toContain("$12.50");
+  });
+
+  it("explains malformed sources in status without echoing their contents", async () => {
+    publish("broken", { version: 1, label: "secret-value" });
+    const status = await run("status", ["--provider", "ext-broken"]);
+    expect(status.stdout).toContain("ext-broken");
+    expect(status.stdout).toContain("invalid");
+    expect(status.stdout).not.toContain("secret-value");
   });
 });

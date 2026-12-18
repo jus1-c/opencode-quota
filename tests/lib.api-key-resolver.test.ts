@@ -2,7 +2,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { CredentialRow } from "../src/lib/opencode-auth.js";
-import { createFakeIntegration } from "./helpers/fake-integration.js";
+import { createFakeIntegration, type FakeCredential } from "./helpers/fake-integration.js";
 
 const mocks = vi.hoisted(() => ({
   existsSync: vi.fn(),
@@ -30,6 +30,9 @@ import {
   getApiKeyLoginDiagnostics,
   firstLoginRow,
   parseApiKeyLogin,
+  readApiKeyLoginRow,
+  readKeyLogins,
+  readVendorKeys,
   resolveApiKey,
   resolveApiKeyFromEnvAndConfig,
   resolveApiKeyLogin,
@@ -274,7 +277,7 @@ describe("trusted config parsing", () => {
     await expect(resolveApiKey(spec, PROJECT)).resolves.toBeNull();
   });
 
-  it("a key the project clears falls through to the stored login; an env key still wins", async () => {
+  it("a key the project clears falls through to the stored login; a stored login wins over an env key", async () => {
     mockConfigFiles({
       [TRUSTED.json]: legacyConfig({ deepseek: "global-key" }),
       [PROJECT_FILE]: JSON.stringify({ providers: { deepseek: { settings: { apiKey: null } } } }),
@@ -290,7 +293,7 @@ describe("trusted config parsing", () => {
     process.env.DEEPSEEK_API_KEY = "env-key";
     await expect(resolveApiKeyLogin(spec, PROJECT)).resolves.toEqual({
       state: "configured",
-      apiKey: "env-key",
+      apiKey: "stored-key",
     });
   });
 
@@ -450,9 +453,23 @@ describe("API key login vendors (a broken stored login is reported, not skipped)
   });
 
   it.each(LOGIN_VENDORS)(
-    "%s: env keys win in order and skip the stored logins",
+    "%s: a stored key login wins over env keys, env keys win in order over a broken stored login",
     async (_id, expected, spec) => {
+      mocks.readActiveCredentialRowsCached.mockResolvedValue(
+        asRows({ [expected.authKeys[0]]: { type: "api", key: "stored-key" } }),
+      );
       for (const name of expected.envVars) process.env[name] = `${name}-value`;
+      await expect(resolveApiKeyLogin(spec, PROJECT)).resolves.toEqual({
+        state: "configured",
+        apiKey: "stored-key",
+      });
+      await expect(getApiKeyLoginDiagnostics(spec, PROJECT)).resolves.toEqual({
+        state: "configured",
+        source: "opencode.db",
+        checkedPaths: expected.envVars.map((name) => `env:${name}`),
+        credentialDatabasePaths: DB_PATHS,
+      });
+
       mocks.readActiveCredentialRowsCached.mockResolvedValue(
         asRows({ [expected.authKeys[0]]: { type: "oauth" } }),
       );
@@ -460,14 +477,13 @@ describe("API key login vendors (a broken stored login is reported, not skipped)
         state: "configured",
         apiKey: `${expected.envVars[0]}-value`,
       });
-      expect(mocks.readActiveCredentialRowsCached).not.toHaveBeenCalled();
 
       const lastEnvVar = expected.envVars.at(-1)!;
       for (const name of expected.envVars.slice(0, -1)) delete process.env[name];
-      await expect(getApiKeyLoginDiagnostics(spec, PROJECT)).resolves.toEqual({
+      mockConfigFiles({});
+      await expect(getApiKeyLoginDiagnostics(spec, PROJECT)).resolves.toMatchObject({
         state: "configured",
         source: `env:${lastEnvVar}`,
-        checkedPaths: [`env:${lastEnvVar}`],
         credentialDatabasePaths: DB_PATHS,
       });
     },
@@ -491,7 +507,6 @@ describe("API key login vendors (a broken stored login is reported, not skipped)
         checkedPaths: [TRUSTED.jsonc],
         credentialDatabasePaths: DB_PATHS,
       });
-      expect(mocks.readActiveCredentialRowsCached).not.toHaveBeenCalled();
 
       mockConfigFiles({ [PROJECT_FILE]: legacyConfig({ [expected.providerKeys[0]]: "k" }) });
       await expect(getApiKeyLoginDiagnostics(spec, PROJECT)).resolves.toEqual({
@@ -500,7 +515,6 @@ describe("API key login vendors (a broken stored login is reported, not skipped)
         checkedPaths: [PROJECT_FILE],
         credentialDatabasePaths: DB_PATHS,
       });
-      expect(mocks.readActiveCredentialRowsCached).not.toHaveBeenCalled();
     },
   );
 
@@ -532,6 +546,205 @@ describe("API key login vendors (a broken stored login is reported, not skipped)
       });
     },
   );
+});
+
+describe("logins OpenCode no longer registers", () => {
+  /** A stored key login; `registered: false` is one the id list() does not show. */
+  function keyLogin(integrationId: string, id: string, registered = true, key = `${id}-key`) {
+    return {
+      integrationId,
+      id,
+      label: "default",
+      registered,
+      method: "key" as const,
+      value: { type: "key", key },
+    };
+  }
+
+  /** Binds these logins as the credential source while `check` runs. */
+  async function withLogins<T>(
+    credentials: FakeCredential[],
+    check: (integration: ReturnType<typeof createFakeIntegration>) => Promise<T>,
+  ): Promise<T> {
+    const actual = await vi.importActual<typeof import("../src/lib/opencode-auth.js")>(
+      "../src/lib/opencode-auth.js",
+    );
+    const integration = createFakeIntegration(credentials);
+    const unbind = actual.bindCredentialSource(
+      actual.createIntegrationCredentialSource(integration as never),
+    );
+    try {
+      return await check(integration);
+    } finally {
+      unbind();
+      actual.notifyCredentialsChanged();
+    }
+  }
+
+  it("drops a login stored under an id OpenCode no longer has, and reports that id", async () => {
+    const result = await withLogins([keyLogin("kimi-for-coding", "cred_stranded", false)], () =>
+      readKeyLogins(API_KEY_VENDORS["kimi-code-plan-cn"]),
+    );
+
+    expect(result).toEqual({ logins: [], ignored: ["kimi-for-coding"] });
+  });
+
+  it("keeps two ids holding different keys as two logins", async () => {
+    const result = await withLogins(
+      [keyLogin("kimi", "cred_one"), keyLogin("kimi-for-coding", "cred_two")],
+      () => readKeyLogins(API_KEY_VENDORS["kimi-code-plan-cn"]),
+    );
+
+    expect(result.logins.map(({ row }) => row.id).sort()).toEqual(["cred_one", "cred_two"]);
+    expect(result.ignored).toEqual([]);
+  });
+
+  it("counts one key stored under two registered ids as one login", async () => {
+    const result = await withLogins(
+      [
+        keyLogin("kimi-for-coding", "cred_old", true, "shared-key"),
+        keyLogin("kimi-code-plan-cn", "cred_new", true, "shared-key"),
+      ],
+      () => readKeyLogins(API_KEY_VENDORS["kimi-code-plan-cn"]),
+    );
+
+    expect(result.logins.map(({ row }) => row.id)).toEqual(["cred_new"]);
+    expect(result.ignored).toEqual([]);
+  });
+
+  it("keeps two ids holding different keys as two logins, including when authKeys[0] is present", async () => {
+    const result = await withLogins(
+      [
+        keyLogin("kimi-code-plan-cn", "cred_primary", true, "primary-key"),
+        keyLogin("kimi-for-coding", "cred_alias", true, "alias-key"),
+      ],
+      () => readKeyLogins(API_KEY_VENDORS["kimi-code-plan-cn"]),
+    );
+
+    expect(result.logins.map(({ row }) => row.id)).toEqual(["cred_primary", "cred_alias"]);
+    expect(result.ignored).toEqual([]);
+  });
+
+  it("counts one key stored under two registered ids as one login, keeping distinct keys", async () => {
+    const result = await withLogins(
+      [
+        keyLogin("kimi-for-coding", "cred_old", true, " shared-key "),
+        keyLogin("kimi-code-plan-cn", "cred_new", true, "shared-key"),
+        keyLogin("kimi", "cred_distinct", true, "other-key"),
+      ],
+      () => readKeyLogins(API_KEY_VENDORS["kimi-code-plan-cn"]),
+    );
+
+    expect(result.logins.map(({ row }) => row.id)).toEqual(["cred_new", "cred_distinct"]);
+    expect(result.ignored).toEqual([]);
+  });
+
+  it("keeps active logins when integration.list() throws", async () => {
+    const result = await withLogins(
+      [keyLogin("kimi-code-plan-cn", "cred_active", true, "active-key")],
+      async (integration) => {
+        integration.list.mockRejectedValueOnce(new Error("list failed"));
+        return readKeyLogins(API_KEY_VENDORS["kimi-code-plan-cn"]);
+      },
+    );
+
+    expect(result.logins.map(({ row, auth }) => [row.id, auth])).toEqual([
+      ["cred_active", { state: "configured", apiKey: "active-key" }],
+    ]);
+    expect(result.ignored).toEqual([]);
+  });
+
+  it("ignores a stranded unregistered login so an env key is still used", async () => {
+    process.env.KIMI_CN_API_KEY = "env-cn-key";
+    mockConfigFiles({ [TRUSTED.json]: legacyConfig({ "kimi-code-plan-cn": "config-key" }) });
+
+    const keys = await withLogins(
+      [keyLogin("kimi-for-coding", "cred_stranded", false, "stranded-key")],
+      () => readVendorKeys(API_KEY_VENDORS["kimi-code-plan-cn"], PROJECT),
+    );
+
+    expect(keys).toEqual({
+      envOrConfig: { key: "env-cn-key", source: "env:KIMI_CN_API_KEY" },
+      logins: [],
+      broken: null,
+      ignored: ["kimi-for-coding"],
+    });
+  });
+
+  it("never reads the fallback login row for a vendor whose only login is stranded", async () => {
+    mocks.readActiveCredentialRowsCached.mockResolvedValue(
+      asRows({ "kimi-for-coding": { type: "api", key: "stranded-key" } }),
+    );
+
+    const keys = await withLogins([keyLogin("kimi-for-coding", "cred_stranded", false)], () =>
+      readVendorKeys(API_KEY_VENDORS["kimi-code-plan-cn"], PROJECT),
+    );
+
+    expect(keys).toEqual({
+      envOrConfig: null,
+      logins: [],
+      broken: null,
+      ignored: ["kimi-for-coding"],
+    });
+    expect(mocks.readActiveCredentialRowsCached).not.toHaveBeenCalled();
+  });
+
+  it("ignores an unregistered kimi-for-coding login in resolveApiKey, resolveApiKeyLogin, and readApiKeyLoginRow so KIMI_CN_API_KEY wins", async () => {
+    const actual = await vi.importActual<typeof import("../src/lib/opencode-auth.js")>(
+      "../src/lib/opencode-auth.js",
+    );
+    mocks.readActiveCredentialRowsCached.mockImplementation(actual.readActiveCredentialRowsCached);
+    process.env.KIMI_CN_API_KEY = "env-cn-key";
+    const spec = API_KEY_VENDORS["kimi-code-plan-cn"];
+
+    await withLogins(
+      [keyLogin("kimi-for-coding", "cred_stranded", false, "stranded-key")],
+      async () => {
+        await expect(readApiKeyLoginRow(spec)).resolves.toBeUndefined();
+        await expect(resolveApiKey(spec, PROJECT)).resolves.toEqual({
+          key: "env-cn-key",
+          source: "env:KIMI_CN_API_KEY",
+        });
+        await expect(resolveApiKeyLogin(spec, PROJECT)).resolves.toEqual({
+          state: "configured",
+          apiKey: "env-cn-key",
+        });
+      },
+    );
+
+    await withLogins(
+      [keyLogin("kimi-code-plan-cn", "cred_active", true, "stored-key")],
+      async () => {
+        await expect(readApiKeyLoginRow(spec)).resolves.toMatchObject({
+          id: "cred_active",
+          registered: true,
+        });
+        await expect(resolveApiKey(spec, PROJECT)).resolves.toEqual({
+          key: "stored-key",
+          source: "opencode.db",
+        });
+        await expect(resolveApiKeyLogin(spec, PROJECT)).resolves.toEqual({
+          state: "configured",
+          apiKey: "stored-key",
+        });
+      },
+    );
+
+    await withLogins(
+      [keyLogin("kimi-for-coding", "cred_active_unknown", false, "active-when-list-fails")],
+      async (integration) => {
+        integration.list.mockRejectedValue(new Error("list failed"));
+        await expect(resolveApiKey(spec, PROJECT)).resolves.toEqual({
+          key: "active-when-list-fails",
+          source: "opencode.db",
+        });
+        await expect(resolveApiKeyLogin(spec, PROJECT)).resolves.toEqual({
+          state: "configured",
+          apiKey: "active-when-list-fails",
+        });
+      },
+    );
+  });
 });
 
 describe("per-vendor differences", () => {

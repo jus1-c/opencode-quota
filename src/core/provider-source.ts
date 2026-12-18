@@ -9,6 +9,7 @@ import type {
   QuotaProviderCacheContext,
   QuotaProviderContext,
 } from "../lib/entries.js";
+import { externalPrefixes, readExternalSources } from "../lib/external-sources.js";
 import { withOpenCodeConfigReadScope } from "../lib/opencode-config-files.js";
 import {
   getQuotaProviderDisplayLabel,
@@ -37,12 +38,14 @@ import type { SessionModel } from "./types.js";
 
 export type ProviderSourceHost = {
   /** OpenCode's provider list, for availability and model checks. */
-  client: QuotaProviderContext["client"];
+  listProviderIds: () => Promise<string[]>;
   /** The project folder quota is computed for. */
   workspaceRoot: string;
   /** The folder OpenCode runs the session in; see `QuotaProviderContext.locationDirectory`. */
   locationDirectory: string;
   settings: () => LoadedSettings;
+  /** CLI filter, including providers discovered outside the registry. */
+  onlyProviderId?: string;
   /** The registered providers in display order; `getProviders()` when absent. */
   providers?: () => readonly QuotaProvider[];
 };
@@ -79,10 +82,9 @@ export function providerContext(
   model?: SessionModel,
 ): QuotaProviderContext {
   const { settings, fromFile } = loaded;
-  const { anthropic, cursor, opencode } = settings.providers;
+  const { anthropic, cursor, opencode, openai } = settings.providers;
   return {
-    client: host.client,
-    resolveRuntimeProviderIds: createRuntimeProviderIdResolver(host.client),
+    resolveRuntimeProviderIds: createRuntimeProviderIdResolver(host.listProviderIds),
     workspaceRoot: host.workspaceRoot,
     locationDirectory: host.locationDirectory,
     config: {
@@ -91,10 +93,10 @@ export function providerContext(
       cursorIncludedApiUsd: cursor.includedApiUsd ?? undefined,
       cursorBillingCycleStartDay: cursor.billingCycleStartDay ?? undefined,
       opencodeMonthlyLimit: opencode.monthlyLimitUsd ?? undefined,
+      openaiCodexCliSource: openai.codexCliSource,
       requestTimeoutMs: settings.providers.checking.requestTimeoutMs,
       requestTimeoutMsConfigured: fromFile.includes("providers.checking.requestTimeoutMs"),
       enabledProviders: registryProviderIds(registeredProviders(host), settings.providers.off),
-      automaticDiscovery: true,
       quotaProviders: cloneQuotaProviders(settings.providers.custom),
       currentModel: model?.id,
       currentProviderID: model?.providerID,
@@ -114,7 +116,6 @@ function providerIdsForModel(
         currentModel: model.id,
         currentProviderID: model.providerID,
         enabledProviders: ctx.config.enabledProviders,
-        automaticDiscovery: ctx.config.automaticDiscovery,
         quotaProviders: ctx.config.quotaProviders,
       }),
     )
@@ -210,12 +211,46 @@ export async function keyedLogins(
   );
 }
 
+/** Only settings that change this provider's answer may separate checks of the same login. */
+function providerSettingsKey(
+  id: string,
+  config: QuotaProviderContext["config"],
+  definition?: QuotaProviderDefinition,
+): string {
+  switch (id) {
+    case "anthropic":
+      return JSON.stringify([config.anthropicBinaryPath]);
+    case "cursor":
+      return JSON.stringify([
+        config.cursorPlan,
+        config.cursorIncludedApiUsd,
+        config.cursorBillingCycleStartDay,
+      ]);
+    case "opencode":
+      return JSON.stringify([config.opencodeMonthlyLimit]);
+    case "openai":
+      return config.openaiCodexCliSource ? JSON.stringify(["codex-cli"]) : "";
+    case QUOTA_PROVIDERS_AGGREGATE_ID:
+      return JSON.stringify(definition ?? config.quotaProviders ?? []);
+    default:
+      return "";
+  }
+}
+
 function storeProvider(
   provider: QuotaProvider,
   ctx: QuotaProviderContext,
-  settingsKey: string,
+  checkingMinIntervalMs: number,
   definition?: QuotaProviderDefinition,
 ): StoreProvider {
+  const settingsKey = providerSettingsKey(provider.id, ctx.config, definition);
+  let minIntervalMs = definition?.minIntervalMs;
+  if (provider.minIntervalMs !== undefined) {
+    minIntervalMs = Math.max(provider.minIntervalMs, checkingMinIntervalMs, minIntervalMs ?? 0);
+  } else if (isLiveLocalUsageProviderId(provider.id)) {
+    // Cursor counts OpenCode's own history: cheap, and stale at once.
+    minIntervalMs = 0;
+  }
   const cacheContext = () =>
     definition
       ? Promise.resolve({ runtimeEligibleQuotaProviders: [definition] })
@@ -232,9 +267,7 @@ function storeProvider(
     id: provider.id,
     ...(definition ? { key: `${provider.id}:${definition.id}` } : {}),
     label: getQuotaProviderDisplayLabel(provider.id),
-    // Cursor counts OpenCode's own history: cheap, and stale at once.
-    ...(isLiveLocalUsageProviderId(provider.id) ? { minIntervalMs: 0 } : {}),
-    ...(definition?.minIntervalMs === undefined ? {} : { minIntervalMs: definition.minIntervalMs }),
+    ...(minIntervalMs === undefined ? {} : { minIntervalMs }),
     ...(definition
       ? {
           restoreExportPart(snapshot) {
@@ -265,16 +298,15 @@ function storeProvider(
         provider.cachePolicy.kind !== "resolved-auth" || isResolvedAuthIdentityKeyDurable();
       return { key: `${account}\u001f${settingsKey}`, persist };
     },
-    async fetch() {
-      const result = await provider.fetch(ctx, await cacheContext());
+    async fetch(reason) {
+      const request = reason === "manual" ? { ...ctx, manualRefresh: true } : ctx;
+      const result = await provider.fetch(request, await cacheContext());
       const fetched = rowsFromProviderResult(provider.id, result);
       const exportPart = (check: CheckForExport) => buildExportPart(check, result.accounts);
-      if (!fetched.rowLogins) return { ...fetched, buildExportPart: exportPart };
-      return {
-        ...fetched,
-        rowLogins: await keyedLogins(provider.id, fetched.rowLogins),
-        buildExportPart: exportPart,
-      };
+      if (fetched.rowLogins) fetched.rowLogins = await keyedLogins(provider.id, fetched.rowLogins);
+      if (fetched.emptyLogins)
+        fetched.emptyLogins = await keyedLogins(provider.id, fetched.emptyLogins);
+      return { ...fetched, buildExportPart: exportPart };
     },
   };
 }
@@ -315,16 +347,7 @@ async function readProviderSource(
       }
     }),
   );
-  // A settings change that alters what a provider reports also changes its identity.
   const { config } = ctx;
-  const settingsKey = JSON.stringify([
-    config.anthropicBinaryPath ?? null,
-    config.cursorPlan,
-    config.cursorIncludedApiUsd ?? null,
-    config.cursorBillingCycleStartDay ?? null,
-    config.opencodeMonthlyLimit ?? null,
-    config.quotaProviders ?? [],
-  ]);
   const availableProviderIds = config.quotaProviders?.length
     ? await openCodeProviderIds(ctx)
     : new Set<string>();
@@ -335,6 +358,8 @@ async function readProviderSource(
   const separateCustomChecks = customDefinitions.some(
     (definition) => definition.minIntervalMs !== undefined,
   );
+  const { minIntervalMs } = loaded.settings.providers.checking;
+  const external = await readExternalSources(loaded.settings.providers.off, host.onlyProviderId);
   return {
     ...(scoped.length ? { scope: JSON.stringify(scoped) } : {}),
     providers: enabled
@@ -342,19 +367,19 @@ async function readProviderSource(
       .flatMap((provider) =>
         provider.id === QUOTA_PROVIDERS_AGGREGATE_ID && separateCustomChecks
           ? customDefinitions.map((definition) =>
-              storeProvider(
-                provider,
-                ctx,
-                JSON.stringify([settingsKey, definition.id]),
-                definition,
-              ),
+              storeProvider(provider, ctx, minIntervalMs, definition),
             )
-          : [storeProvider(provider, ctx, settingsKey)],
+          : [storeProvider(provider, ctx, minIntervalMs)],
       ),
-    minIntervalMs: loaded.settings.providers.checking.minIntervalMs,
-    providerIdsForModel: (model) => providerIdsForModel(providers, ctx, model),
+    minIntervalMs,
+    external,
+    providerIdsForModel: (model, files = external.providers) => [
+      ...providerIdsForModel(providers, ctx, model),
+      ...Object.keys(externalPrefixes(files, model)),
+    ],
     // A custom definition's rows serve only the models the definition serves.
-    rowPrefixesForModel: (model) => ({
+    rowPrefixesForModel: (model, files = external.providers) => ({
+      ...externalPrefixes(files, model),
       [QUOTA_PROVIDERS_AGGREGATE_ID]: customDefinitionIdsForModel(
         ctx,
         availableProviderIds,

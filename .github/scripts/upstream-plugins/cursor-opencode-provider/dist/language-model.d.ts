@@ -7,10 +7,11 @@ import { cursorContextUsageMetadata, type CursorContextUsageSource, type CursorC
 import { type ConversationBlobGraphStats } from "./protocol/blob-store.js";
 import { type CursorSession } from "./session.js";
 import { CursorProviderError } from "./errors.js";
-import { type ModelInfo, type ModelParameterValue } from "./models.js";
 import type { SeedHistoryMessage } from "./protocol/request.js";
 import { type CursorImageInput } from "./image-input.js";
 import { type HostNoteBatch } from "./protocol/host-notes.js";
+/** The newest notes kept per checkpoint: a long session must not refill its next context with old ones. */
+export declare const MAX_CHECKPOINT_HOST_NOTE_CHARS: number;
 type PromptIdentity = {
     hostAgent?: string;
     systemPromptHash?: string;
@@ -59,9 +60,54 @@ export declare function releaseHostNoteInjectionsForTests(sessionKey: string): {
 };
 type V3Part = LanguageModelV3StreamPart;
 export declare function createCursorLanguageModel(modelId: string, providerId: string, options: CreateCursorOptions): LanguageModelV3;
+/** The user text of a history-import turn; its reply is discarded. */
+export declare const HISTORY_IMPORT_ACK = "The earlier turns above are this session's conversation so far, imported from OpenCode. Reply only: OK";
+export type CompactionMode = "live" | "import";
+/**
+ * The cancel result for an exec still pending when a compaction ends its turn
+ * without a result for it. The host may have run the tool, so it is no claim
+ * either way.
+ */
+export declare const COMPACTION_PENDING_CANCEL_REASON: string;
+/**
+ * The user text of the first Run after a compaction when the host's request
+ * carries only its copy of the summary (OpenCode 2 mid-turn): the turn goes on.
+ */
+export declare const COMPACTION_CONTINUE_TEXT = "Continue the task from the conversation summary. Do not repeat completed work.";
+export declare function setSummarizeReadIdleMsForTests(ms: number | undefined): void;
+/**
+ * Summarize the session's Cursor conversation for a host compaction. `history`
+ * is the host transcript to import when Cursor does not hold it (Decision B).
+ */
+export declare function summarizeForHostCompaction(input: {
+    modelId: string;
+    options: CreateCursorOptions;
+    callOptions: LanguageModelV3CallOptions;
+    history: LanguageModelV3CallOptions["prompt"];
+    /** The host replays the summary as an assistant message (OpenCode 1.x). */
+    recordStep: boolean;
+    retryPolicy: CursorRetryPolicy;
+    requestedAt: number;
+}): Promise<{
+    summary: string;
+    mode: CompactionMode;
+    conversationId: string;
+}>;
+/**
+ * The host history a compaction call carries, for the import (Decision B),
+ * without the host's own summary instructions. OpenCode 1.x sends one user
+ * message: its serialized transcript inside `<conversation>` (upstream 1.19.6
+ * `buildPrompt`), an optional `<prior-summary>`, then its template; the
+ * transcript is split at each `[User]:` entry so it fills the 5 prepended
+ * turns. A host that sends the conversation as messages gets them all but its
+ * final user message (the summary request). Any other single message (a
+ * plugin's custom `experimental.session.compacting` prompt) imports whole.
+ */
+export declare function compactionCallHistory(prompt: LanguageModelV3CallOptions["prompt"]): LanguageModelV3CallOptions["prompt"];
 export declare function pumpWithRecovery(input: {
     initialSession: CursorSession;
-    controller: ReadableStreamDefaultController<V3Part>;
+    /** Omitted for the compaction history import, whose reply is discarded. */
+    controller?: ReadableStreamDefaultController<V3Part>;
     abortSignal?: AbortSignal;
     retryPolicy?: CursorRetryPolicy;
     retryBudget?: RetryBudget;
@@ -71,12 +117,12 @@ export declare function pumpWithRecovery(input: {
     onSession?: (session: CursorSession) => void;
     maxRecoveries?: number;
     /**
-     * Set when the credential source can renew: called once per turn after
-     * Cursor rejects the token (401 / unauthenticated) before the attempt did
-     * anything, so the reopened Run uses a force-renewed token. This retry does
-     * not count against the transient-failure budget.
+     * Called after Cursor rejects the token (401 / unauthenticated) before the
+     * attempt did anything; true when the reopened Run gets a force-renewed one
+     * (`CallCredential.renewRejected`). This retry does not count against the
+     * transient-failure budget.
      */
-    renewRejectedCredential?: () => void;
+    renewRejectedCredential?: () => boolean;
 }): Promise<CursorSession>;
 export type CursorRunRecovery = {
     kind: "rebase";
@@ -131,6 +177,8 @@ export declare function preparePriorSessionForFreshTurn(openCodeSessionId: strin
     timeoutMs?: number;
     /** Tool results already in this prompt; deliver any that match held pendings before cancel. */
     toolResults?: ExtractedToolResult[];
+    /** The result text for pendings without one (default: a new user turn started). */
+    cancelReason?: string;
     hostAgent?: string;
     sessionEditsDenied?: boolean;
     sessionPermissionsUnavailable?: boolean;
@@ -141,7 +189,7 @@ export declare function preparePriorSessionForFreshTurn(openCodeSessionId: strin
  *
  * @returns number of pendings successfully cancelled
  */
-export declare function cancelPendingExecsForFreshTurn(session: CursorSession): Promise<number>;
+export declare function cancelPendingExecsForFreshTurn(session: CursorSession, reason?: string): Promise<number>;
 /**
  * While the host runs a step's tools nothing pumps the Run, but Cursor keeps
  * writing: right after a step it sends `tool_requests_listed` or a checkpoint,
@@ -197,15 +245,16 @@ export declare function deliverContinuationResults(session: CursorSession, trail
     sessionEditsDenied?: boolean;
     sessionPermissionsUnavailable?: boolean;
 }): Promise<CursorSession | undefined>;
-/** Notes the interrupted Run's own request delivered, older than the deferred ones. */
-export declare function restoreInterruptedRunHostNotes(sessionKey: string, persisted: string | undefined, deferred: string | undefined): void;
+/** Notes the saved checkpoint holds, older than the deferred ones. */
+export declare function restoreCheckpointHostNotes(sessionKey: string, persisted: string | undefined, deferred: string | undefined): void;
 /** Notes the restart snapshot kept for this session's next user turn. */
 export declare function restorePersistedHostNotes(sessionKey: string, persisted: string | undefined): void;
 /**
  * Host notes a new Run's user turn carries, as `<system_reminder>` blocks:
  * notes no earlier Run delivered, then notes OpenCode placed before this user
  * message (they exist only in host history, which a checkpointed Run does not
- * resend). Call `sent()` once the Run request is written.
+ * resend). Call `sent()` with the Run once its request is written: the Run then
+ * owns the carried notes until its checkpoint holds them.
  */
 export declare function prepareUserTurnHostNotes(input: {
     sessionKey?: string;
@@ -216,13 +265,21 @@ export declare function prepareUserTurnHostNotes(input: {
     resuming: boolean;
     /** The history actually seeded by a Run without a checkpoint. */
     seedHistory?: readonly SeedHistoryMessage[];
+    /** Notes trailing the interrupted tool step in a history rebuild. */
+    seededStepNotes?: readonly string[];
     /** Messages carried as the live action, rather than replayed in seed history. */
     liveTurnStart?: number;
 }): {
     reminders: string[];
     carriedNotes: HostNoteBatch[];
-    sent: () => void;
+    sent: (run: CursorSession) => void;
 };
+/**
+ * The same host history boundary must scope both answered copies and already-promoted receipts.
+ * OpenCode 2 lowers one message differently for a model request and for its compaction hook (tool
+ * outputs, part metadata), so only its role, text and tool call ids identify it.
+ */
+export declare function steerHostTurn(prompt: LanguageModelV3CallOptions["prompt"], start: number): string;
 /**
  * Read the held-open stream, emitting stream parts, until the turn boundary:
  *  - tool call(s) for one Cursor generation → emit each tool-call as it
@@ -234,7 +291,7 @@ export declare function prepareUserTurnHostNotes(input: {
  *    (after host tools were already emitted, finish "tool-calls" instead and
  *    let the continuation rebase).
  */
-export declare function pump(session: CursorSession, controller: ReadableStreamDefaultController<V3Part>, ids: {
+export declare function pump(session: CursorSession, controller: ReadableStreamDefaultController<V3Part> | undefined, ids: {
     textId: string;
     reasoningId: string;
 }, abortSignal?: AbortSignal): Promise<void>;
@@ -305,9 +362,11 @@ export declare function cursorTurnEndedProviderMetadata(te: Record<string, unkno
     };
 };
 /** Partial assistant output may grow on a host retry; it is not a new user turn. */
-export declare function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"], withoutLastInterruptionNotice?: boolean): string;
+export declare function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"]): string;
 /** All user messages after the last assistant/tool boundary form one live user turn. */
-export declare function liveUserTurn(prompt: LanguageModelV3CallOptions["prompt"]): {
+export declare function liveUserTurn(prompt: LanguageModelV3CallOptions["prompt"], opts?: {
+    omit?: (text: string) => boolean;
+}): {
     start: number;
     text: string;
 } | undefined;
@@ -323,24 +382,32 @@ export declare function extractPromptHistory(prompt: LanguageModelV3CallOptions[
     preserveTrailingUser?: boolean;
     toolResults?: "omit" | "all" | "trailing";
     liveTurnStart?: number;
+    /** Receives the seed message each user, assistant and tool message went into, by prompt index. */
+    seeds?: Map<number, SeedHistoryMessage>;
 }): SeedHistoryMessage[];
-/** Share of the target context a foreign-history rebase may fill before compaction. */
-export declare const FOREIGN_HISTORY_REBASE_CONTEXT_SHARE = 0.8;
+/** The seed budget of a route with a measured silent cutoff, or undefined (no check, like Cursor CLI). */
+export declare function measuredContextBudget(cursorModelId: string): number | undefined;
 /**
- * A foreign-history rebase replays the full host history. When that cannot fit,
- * fail before opening a Run with an error hosts classify as context overflow
- * (HTTP 413 + "prompt is too long"), so the host compacts and retries.
+ * Cursor CLI sends history without a size check and Cursor's harness
+ * summarizes what does not fit. A route measured to drop older input silently
+ * instead (`src/effective-context-data.ts`) would lose the oldest turns
+ * without notice, so a seed over its budget fails before opening a Run with
+ * the error hosts classify as context overflow (HTTP 413 + "prompt is too
+ * long"), and the host compacts. Other models are not checked.
  */
-export declare function assertForeignHistoryRebaseFits(input: {
-    modelInfo: ModelInfo | undefined;
+export declare function assertMeasuredContextFits(input: {
     cursorModelId: string;
-    maxMode: boolean;
-    /** Resolved variant tuple; its `context` is the Run's window when present. */
-    parameters?: ModelParameterValue[];
-    history: SeedHistoryMessage[];
+    history: readonly SeedHistoryMessage[];
     systemPrompt: string | undefined;
     userText: string;
 }): void;
+/**
+ * The history-import turn of a compaction cannot refuse on size: compaction is
+ * what has to shrink. On a route with a measured cutoff it keeps the newest
+ * messages that fit and says, like Cursor's summarizer, how many it left out,
+ * so the loss is explicit instead of silent.
+ */
+export declare function trimHistoryToMeasuredContext(cursorModelId: string, history: readonly SeedHistoryMessage[], extraChars: number): SeedHistoryMessage[];
 /** OpenCode session id header, if present. */
 export declare function opencodeSessionKey(callOptions: LanguageModelV3CallOptions): string | undefined;
 /**
@@ -389,12 +456,13 @@ export declare function resolveTurnToolState(input: {
 }>;
 export declare function resolveTurnConversationReset(input: {
     sessionKey?: string;
-    isCompaction: boolean;
+    /** The provider's history-import turn always starts a fresh conversation. */
+    historyImport?: boolean;
     historyRewrite?: boolean;
     /** @deprecated Ignored — prompt identity never remints. Kept for call-site compat. */
     promptIdentity?: PromptIdentity;
 }): {
     reset: boolean;
-    reason?: "compaction" | "post-compaction-rebase" | "history-rewrite";
+    reason?: "history-import" | "post-compaction-rebase" | "history-rewrite";
 };
 export declare function resetTurnStateForTests(): void;

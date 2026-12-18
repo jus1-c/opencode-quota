@@ -47,7 +47,7 @@ export function visibleRow(row: QuotaRow, names: Readonly<Record<string, string>
 
 /** One provider account on a surface: its title, its rows, and its last error. */
 export type Group = {
-  /** Provider id, or `${providerId} (account)` when it has several accounts. */
+  /** Provider id, qualified by its account for multi-login providers or by stable external account prefix. */
   id: string;
   providerId: string;
   /** "Claude" or "Claude (work)". */
@@ -59,6 +59,29 @@ export type Group = {
   /** True before the provider was ever checked. */
   unchecked: boolean;
 };
+
+/** A multi-account provider can serve several OpenCode providers at once. */
+export function isCurrentGroup(
+  snapshot: QuotaSnapshot,
+  group: Pick<Group, "providerId" | "id">,
+): boolean {
+  if (!snapshot.currentModelProviderIds?.includes(group.providerId)) return false;
+  if (!group.providerId.startsWith("ext-")) return true;
+  const prefixes = snapshot.currentModelRowPrefixes?.[group.providerId];
+  return prefixes?.includes(`${group.id}.`) ?? false;
+}
+
+/** Compact surfaces may omit the plan, but CLI quota must still name its source, including after a login alias. */
+export function compactName(group: Group): string {
+  if (group.providerId.startsWith("ext-")) return group.title;
+  if (
+    group.providerId === "openai" &&
+    /(?:^| \()Codex CLI(?:, |\)$|$)/u.test(group.account ?? "")
+  ) {
+    return group.id.endsWith(".codex_credits") ? `${group.name} (Codex CLI)` : "Codex CLI";
+  }
+  return group.name;
+}
 
 /** `ids` first in the given order, then the rest in their own order. */
 export function ordered<T>(
@@ -79,7 +102,31 @@ export function ordered<T>(
  * the status line and the big bar show first. A failed check can't be told apart by account
  * (a custom source that failed has none), so the other accounts keep their rows without it.
  */
-function groupsOf(provider: ProviderSnapshot, rows: VisibleRow[], hadRows: boolean): Group[] {
+function groupsOf(provider: ProviderSnapshot, rows: VisibleRow[]): Group[] {
+  // A publisher may omit a label or give two logins the same one. Its account
+  // prefix is stable across renames, expiration and reordering.
+  if (provider.providerId.startsWith("ext-")) {
+    const groups = new Map<string, Group>();
+    for (const item of rows) {
+      const { id, account } = item.row;
+      const prefix = id.slice(0, id.lastIndexOf("."));
+      let group = groups.get(prefix);
+      if (!group) {
+        group = {
+          id: prefix,
+          providerId: provider.providerId,
+          name: provider.label,
+          account,
+          title: account ? `${provider.label} (${account})` : provider.label,
+          rows: [],
+          unchecked: false,
+        };
+        groups.set(prefix, group);
+      }
+      group.rows.push(item);
+    }
+    return [...groups.values()];
+  }
   const accounts = [...new Set(provider.rows.map((row) => row.account))];
   if (accounts.length === 0) accounts.push(undefined);
   const several = accounts.length > 1;
@@ -104,7 +151,7 @@ function groupsOf(provider: ProviderSnapshot, rows: VisibleRow[], hadRows: boole
       ),
     )
     // An account whose rows are all hidden is left out.
-    .filter((item) => !hadRows || item.rows.length > 0);
+    .filter((item) => provider.rows.length === 0 || item.rows.length > 0);
   if (!provider.error) return groups;
   // Every row hidden: the error still shows, on a line of the provider's own.
   const [first = group(several ? undefined : accounts[0], []), ...rest] = groups;
@@ -135,7 +182,7 @@ export function visibleGroups(
       !hidden.has(provider.providerId) &&
       (currentModel === undefined || currentModel.includes(provider.providerId)),
   );
-  return providers.flatMap((provider) => {
+  const groups = providers.flatMap((provider) => {
     // A provider whose rows serve different models shows only those of the current one.
     const prefixes = rowPrefixes?.[provider.providerId];
     const rows = ordered(provider.rows, (row) => row.id, shown.rowOrder[provider.providerId] ?? [])
@@ -145,8 +192,26 @@ export function visibleGroups(
       )
       .filter((row) => words.detail === "detailed" || row.prominence === "primary")
       .map((row) => visibleRow(row, names));
-    return groupsOf(provider, rows, provider.rows.length > 0);
+    return groupsOf(provider, rows);
   });
+
+  // Only a single account has the bare provider id. A partial failure may belong to
+  // a different custom source with no rows, so keep the collective heading there.
+  const custom = groups.find((group) => group.id === "quota-providers");
+  if (custom?.account && !custom.error) {
+    const name = custom.account.toLowerCase();
+    const collision = groups.some(
+      (other) =>
+        other !== custom &&
+        (other.name.toLowerCase() === name || other.title.toLowerCase() === name),
+    );
+    if (!collision) {
+      custom.name = custom.account;
+      custom.title = custom.account;
+      delete custom.account;
+    }
+  }
+  return groups;
 }
 
 /**

@@ -827,6 +827,16 @@ describe("renderQuotaStatusReport", () => {
       absent: ["checked_at"],
     },
     {
+      name: "AGY CLI errors never include command output or executable paths",
+      provider: snapshot("google-agy-acp", {
+        checkedAtMs: NOW,
+        error: { code: "local_tool", tool: "agy CLI", detail: "/private-dir/agy password=CANARY" },
+        debug: [{ key: "binary_path", value: "/private-dir/agy" }],
+      }),
+      lines: ["- state: error: agy CLI failed (local_tool)"],
+      absent: ["CANARY", "private-dir", "binary_path"],
+    },
+    {
       name: "a long row list, cut; a part the provider named, numbered",
       provider: snapshot("google-agy", {
         checkedAtMs: NOW,
@@ -2277,8 +2287,6 @@ describe("renderQuotaStatusReport", () => {
 });
 
 describe("statusReport", () => {
-  const client = { config: { providers: async () => ({ data: { providers: [] } }) } };
-
   function fakeProvider(
     id: string,
     available: boolean | ((ctx: QuotaProviderContext) => boolean),
@@ -2317,7 +2325,7 @@ describe("statusReport", () => {
     mkdirSync(workspace, { recursive: true });
     const loaded = await loadSettings();
     const host = {
-      client,
+      listProviderIds: async () => [],
       workspaceRoot: workspace,
       locationDirectory: workspace,
       settings: () => loaded,
@@ -2412,6 +2420,34 @@ describe("statusReport", () => {
       expect(data.json.config.enabledProviders).toContain("zai");
     },
   );
+
+  it("drops rows that expire during a built-in status check from comparable data", async () => {
+    vi.setSystemTime(NOW);
+    vi.stubEnv("XDG_STATE_HOME", join(root, "state"));
+    const dir = join(root, "state", "opencode", "opencode-quota", "sources");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "team.json"),
+      JSON.stringify({
+        version: 1,
+        label: "Team",
+        updatedAt: NOW_ISO,
+        expiresAt: new Date(NOW + 1000).toISOString(),
+        accounts: [{ id: "work", rows: [{ id: "daily", label: "Daily", percentRemaining: 42 }] }],
+      }),
+    );
+    const provider = fakeProvider("zai", true);
+    provider.fetch.mockImplementation(async () => {
+      vi.setSystemTime(NOW + 2000);
+      return answer();
+    });
+    registry.providers = [provider];
+    const { data, text } = await statusData();
+    expect(provider.fetch).toHaveBeenCalledOnce();
+    expect(data.hasComparableProviderData).toBe(false);
+    expect(section(text, "ext-team")).toContain("- rows: 0");
+    expect(section(text, "ext-team")).toContain("- expired_rows: 1");
+  });
 
   it("checks every enabled provider through a store and shows what it returned, secrets hidden", async () => {
     const zaiProvider = zai();
@@ -2577,4 +2613,69 @@ describe("statusReport", () => {
     expect(after).toMatch(/- settings_issue: \$file: syntax error on line \d+\n/u);
     expect(after).not.toContain("- conversion:");
   });
+});
+
+describe("renderQuotaStatusReport: Codex CLI fallback", () => {
+  it("names the CLI sign-in a Sign in with ChatGPT login falls back to", async () => {
+    const text = await report({
+      providers: [
+        snapshot("openai", {
+          debug: [
+            { key: "auth_method", value: "chatgpt-token-sharing" },
+            { key: "codex_cli_state", value: "configured" },
+            { key: "codex_cli_sign_in", value: "~/.codex/auth.json" },
+            { key: "codex_cli_account", value: "same" },
+            { key: "codex_cli_expires_at", value: "2026-11-26T15:29:21.000Z" },
+          ],
+        }),
+      ],
+    });
+
+    const openai = section(text, "openai");
+    expect(openai).toContain("- codex_cli_state: configured");
+    expect(openai).toContain("- codex_cli_sign_in: ~/.codex/auth.json");
+    expect(openai).toContain("- codex_cli_account: same");
+    expect(openai).toContain("- codex_cli_expires_at: 2026-11-26T15:29:21.000Z");
+    expect(openai).not.toContain("other details not shown");
+  });
+
+  it("reports a missing CLI sign-in, so the search is visible", async () => {
+    const text = await report({
+      providers: [
+        snapshot("openai", {
+          debug: [
+            { key: "auth_method", value: "chatgpt-token-sharing" },
+            { key: "codex_cli_state", value: "missing" },
+          ],
+        }),
+      ],
+    });
+
+    expect(section(text, "openai")).toContain("- codex_cli_state: missing");
+  });
+});
+
+it("never prints an account id or a private path from a Codex CLI detail", async () => {
+  const text = await report({
+    providers: [
+      snapshot("openai", {
+        debug: [
+          { key: "codex_cli_state", value: SECRET },
+          { key: "codex_cli_sign_in", value: join(root, "person@example.org", "auth.json") },
+          { key: "codex_cli_sign_in", value: "/home/secret/creds.json" },
+          { key: "codex_cli_account", value: "acct-1234" },
+          { key: "codex_cli_expires_at", value: "not a date" },
+        ],
+      }),
+    ],
+  });
+
+  const openai = section(text, "openai");
+  expect(text).not.toContain(SECRET);
+  expect(text).not.toContain(root);
+  expect(text).not.toContain("person@example.org");
+  expect(openai).not.toContain("acct-1234");
+  expect(openai).not.toContain("secret");
+  // A value outside its allowed words is dropped, not shown.
+  expect(openai).not.toContain("codex_cli_account");
 });

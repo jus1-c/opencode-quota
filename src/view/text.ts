@@ -4,7 +4,8 @@
  * text.
  */
 import type { QuotaSnapshot, SessionModelInput, SessionTokens, Words } from "../core/types.js";
-import type { Settings } from "../settings/schema.js";
+import type { ColorRole, SurfaceSettings } from "../settings/display.js";
+
 import { columnsOf } from "./columns.js";
 import {
   type BarShape,
@@ -31,6 +32,7 @@ import {
   rowFacts,
 } from "./row-facts.js";
 import {
+  compactName,
   type Group,
   pickRow,
   statusGroups,
@@ -40,23 +42,8 @@ import {
   windowFor,
 } from "./select.js";
 
-/** Every colored thing quota draws; the TUI maps each to a theme color. */
-export type ColorRole =
-  | "title"
-  | "provider"
-  | "account"
-  | "label"
-  | "good"
-  | "warning"
-  | "low"
-  | "empty"
-  | "percent"
-  | "reset"
-  | "value"
-  | "error"
-  | "statusName"
-  | "separator"
-  | "arrows";
+/** Every colored thing quota draws; each role follows a theme color. */
+export type { ColorRole };
 
 /**
  * A piece of a line. `role` "bar" is the filled part of a bar, drawn in its level color.
@@ -82,7 +69,7 @@ export function withPaceLevel(segments: Segment[], paceLevel: Level | undefined)
 /** A line of a surface. `id` is the provider or row it shows ("" for a spacer). */
 export type Line = { id: string; segments: Segment[] };
 
-export type Layout = Settings["layout"];
+export type Layout = SurfaceSettings["layout"];
 
 export function lineText(line: Line): string {
   return line.segments.map((segment) => segment.text).join("");
@@ -451,7 +438,15 @@ type CollapsedInput = {
  */
 function collapsedName(groups: Group[], group: Group, width: number): string {
   const accounts = groups.filter((other) => other.providerId === group.providerId).length;
-  const name = accounts === 1 && columnsOf(group.title) > width ? group.name : group.title;
+  // The provider name alone fills this column before the seat name even starts.
+  if (
+    accounts > 1 &&
+    group.account &&
+    group.rows.some(({ row }) => row.id.startsWith("alibaba-token-plan.team."))
+  ) {
+    return fit(group.account, width);
+  }
+  const name = accounts === 1 && columnsOf(group.title) > width ? compactName(group) : group.title;
   return fit(name, width);
 }
 
@@ -545,7 +540,7 @@ function statusName(input: StatusInput, group: Group): string {
       .filter((other) => other.providerId === group.providerId)
       .map((other) => other.account),
   ).size;
-  return accounts > 1 ? group.title : group.name;
+  return accounts > 1 ? group.title : compactName(group);
 }
 
 /**
@@ -754,7 +749,7 @@ export function plainLines(params: {
  * How a toast lays out its rows: one line per row under its provider's name ("grouped"), or
  * each row on two lines with a bar as wide as the toast ("detailed").
  */
-export type ToastLayout = Settings["toast"]["layout"];
+export type ToastLayout = SurfaceSettings["toast"]["layout"];
 
 export type ToastInput = {
   groups: Group[];
@@ -763,7 +758,7 @@ export type ToastInput = {
   /** The bar shape and the even-use mark; a toast's bars take the room it has. */
   layout: Layout;
   /** The colors of its roles and levels, for a window that draws the rows itself. */
-  colors: Settings["colors"];
+  colors: SurfaceSettings["colors"];
   toastLayout: ToastLayout;
   /** Columns of text inside the toast (`toastRoom`); no line is wider. */
   room: number;
@@ -991,7 +986,7 @@ export type SurfaceView = { nowMs: number; width: number };
 function surfaceInput(
   surface: Surface,
   snapshot: QuotaSnapshot,
-  settings: Settings,
+  settings: SurfaceSettings,
   nowMs: number,
 ) {
   return {
@@ -1010,7 +1005,7 @@ function surfaceInput(
  */
 export function sidebarPanel(
   snapshot: QuotaSnapshot | undefined,
-  settings: Settings,
+  settings: SurfaceSettings,
   view: SurfaceView & { open: boolean },
 ): { title: string; lines: Line[] } {
   const { nowMs, width } = view;
@@ -1032,7 +1027,7 @@ export function sidebarPanel(
 /** §4.3: what the status line lays out (`statusLayout`, `bigStatusLine`). */
 export function statusLineInput(
   snapshot: QuotaSnapshot,
-  settings: Settings,
+  settings: SurfaceSettings,
   nowMs: number,
 ): StatusInput {
   const input = surfaceInput("statusLine", snapshot, settings, nowMs);
@@ -1046,7 +1041,7 @@ export function statusLineInput(
 /** §4.4: what a quota toast lays out (`toastLines`): its rows, then the tokens when it shows them. */
 export function toastInput(
   snapshot: QuotaSnapshot,
-  settings: Settings,
+  settings: SurfaceSettings,
   view: SurfaceView,
 ): ToastInput {
   return {

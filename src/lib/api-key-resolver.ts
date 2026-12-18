@@ -1,10 +1,11 @@
 /**
  * One API key resolver for every API-key vendor.
  *
- * Order (first wins): environment variables, then the key OpenCode ends up with from the config
- * files that count for the session's folder (`providers.<id>.settings.apiKey`, or the legacy
- * `provider.<id>.options.apiKey`, with `{env:NAME}` templates), then OpenCode's stored logins.
- * Each vendor's spec is its `apiKey` in `provider-registration.ts`.
+ * Order (first wins), as in OpenCode: a usable API-key login saved in OpenCode (the active login
+ * OpenCode uses), then the environment variables, then the key OpenCode ends up with from the
+ * config files that count for the session's folder (`providers.<id>.settings.apiKey`, or the
+ * legacy `provider.<id>.options.apiKey`, with `{env:NAME}` templates). Each vendor's spec is
+ * its `apiKey` in `provider-registration.ts`.
  */
 
 import { sanitizeDisplayText } from "./display-sanitize.js";
@@ -25,7 +26,10 @@ import { QUOTA_PROVIDER_REGISTRATION_SOURCE } from "./provider-registration.js";
 
 /** Where an API key may live for one vendor. */
 export interface ApiKeySpec {
-  /** Checked first, in order. Also the only names allowed in `{env:NAME}` config templates. */
+  /**
+   * Checked in order, when no stored login is set. Also the only names allowed in
+   * `{env:NAME}` config templates.
+   */
   envVars: readonly string[];
   /** Provider ids read from the OpenCode config files, in order. */
   providerKeys: readonly string[];
@@ -87,13 +91,15 @@ async function configsByPriority(directory: string): Promise<OpenCodeConfigDocum
   return [...(await readOpenCodeConfigs(directory))].reverse();
 }
 
-/** The login of the first auth key, in order, that has one among `rows`. */
+/** The login of the first auth key, in order, that has a registered one among `rows`. */
 export function firstLoginRow(
   rows: readonly CredentialRow[],
   authKeys: readonly string[],
 ): CredentialRow | undefined {
   for (const authKey of authKeys) {
-    const row = rows.find((candidate) => candidate.integrationId === authKey);
+    const row = rows.find(
+      (candidate) => candidate.integrationId === authKey && candidate.registered !== false,
+    );
     if (row) return row;
   }
   return undefined;
@@ -257,7 +263,9 @@ function extractStoredApiKey(
   authKeys: readonly string[],
 ): string | null {
   for (const authKey of authKeys) {
-    const value = rows.find((row) => row.integrationId === authKey)?.value;
+    const value = rows.find(
+      (row) => row.integrationId === authKey && row.registered !== false,
+    )?.value;
     const key = value?.key;
     if (value?.type === "api" && typeof key === "string" && key.trim().length > 0) {
       return key.trim();
@@ -270,13 +278,16 @@ export async function resolveApiKey(
   spec: ApiKeySpec,
   directory: string,
 ): Promise<ApiKeyResult | null> {
-  const fromEnvOrConfig = await resolveApiKeyFromEnvAndConfig(spec, directory);
-  if (fromEnvOrConfig) return fromEnvOrConfig;
-
   const { integrationIds, ...options } = loginReadOptions(spec);
-  const rows = await readCredentialRows(integrationIds, { ...options, firstOnly: true });
+  const rows = await readCredentialRows(integrationIds, {
+    ...options,
+    firstOnly: true,
+    checkRegistration: true,
+  });
   const key = extractStoredApiKey(rows, spec.authKeys ?? spec.providerKeys);
-  return key ? { key, source: "opencode.db" } : null;
+  if (key) return { key, source: "opencode.db" };
+
+  return resolveApiKeyFromEnvAndConfig(spec, directory);
 }
 
 /** The vendor's stored login that decides: the active one of its first auth key (cached 5 s). */
@@ -323,14 +334,25 @@ export function parseApiKeyLogin(
     : { state: "invalid", error: `${spec.displayName} auth entry present but key is empty` };
 }
 
+/** The stored login, or the env or config key when that login is not a usable key. */
+async function preferredLoginKey(
+  spec: ApiKeyLoginSpec,
+  directory: string,
+): Promise<{ stored: ApiKeyLoginResult; envOrConfig: ApiKeyResult | null }> {
+  const stored = parseApiKeyLogin(spec, await readApiKeyLoginRow(spec));
+  const envOrConfig =
+    stored.state === "configured" ? null : await resolveApiKeyFromEnvAndConfig(spec, directory);
+  return { stored, envOrConfig };
+}
+
 export async function resolveApiKeyLoginWithDiagnostics(
   spec: ApiKeyLoginSpec,
   directory: string,
 ): Promise<{ auth: ApiKeyLoginResult; diagnostics: ApiKeyLoginDiagnostics }> {
-  const fromEnvOrConfig = await resolveApiKeyFromEnvAndConfig(spec, directory);
-  const auth: ApiKeyLoginResult = fromEnvOrConfig
-    ? { state: "configured", apiKey: fromEnvOrConfig.key }
-    : parseApiKeyLogin(spec, await readApiKeyLoginRow(spec));
+  const { stored, envOrConfig } = await preferredLoginKey(spec, directory);
+  const auth: ApiKeyLoginResult = envOrConfig
+    ? { state: "configured", apiKey: envOrConfig.key }
+    : stored;
   const paths = {
     checkedPaths: getApiKeyCheckedPaths(spec, directory),
     credentialDatabasePaths: getCredentialDatabasePaths(),
@@ -347,7 +369,7 @@ export async function resolveApiKeyLoginWithDiagnostics(
     auth,
     diagnostics: {
       state: "configured",
-      source: fromEnvOrConfig?.source ?? "opencode.db",
+      source: envOrConfig?.source ?? "opencode.db",
       ...paths,
     },
   };
@@ -357,9 +379,8 @@ export async function resolveApiKeyLogin(
   spec: ApiKeyLoginSpec,
   directory: string,
 ): Promise<ApiKeyLoginResult> {
-  const fromEnvOrConfig = await resolveApiKeyFromEnvAndConfig(spec, directory);
-  if (fromEnvOrConfig) return { state: "configured", apiKey: fromEnvOrConfig.key };
-  return parseApiKeyLogin(spec, await readApiKeyLoginRow(spec));
+  const { stored, envOrConfig } = await preferredLoginKey(spec, directory);
+  return envOrConfig ? { state: "configured", apiKey: envOrConfig.key } : stored;
 }
 
 export async function getApiKeyLoginDiagnostics(
@@ -375,35 +396,79 @@ export type KeyLogin = {
 };
 
 /**
+ * Collapse usable key logins that hold the same API key across alias ids (for example the same
+ * key saved under both `kimi-code-plan-cn` and `kimi-for-coding`), preferring the id listed
+ * earlier in `authKeys`. Logins holding distinct keys, and broken logins, are all kept.
+ */
+function dedupeKeyLogins(logins: readonly KeyLogin[], authKeys: readonly string[]): KeyLogin[] {
+  const preferred = new Map<string, KeyLogin>();
+  for (const login of logins) {
+    if (login.auth.state !== "configured") continue;
+    const previous = preferred.get(login.auth.apiKey);
+    if (
+      !previous ||
+      authKeys.indexOf(login.row.integrationId) < authKeys.indexOf(previous.row.integrationId)
+    ) {
+      preferred.set(login.auth.apiKey, login);
+    }
+  }
+  return logins.filter(
+    (login) => login.auth.state !== "configured" || preferred.get(login.auth.apiKey) === login,
+  );
+}
+
+/**
  * Every key login of the vendor stored in OpenCode, in OpenCode's order, with what each one
- * holds. `selectRows` narrows the logins further, for example to drop alias duplicates.
+ * holds. `selectRows` narrows the logins further; by default logins sharing the same API key
+ * across aliases are collapsed to one while distinct keys across all registered ids are kept.
+ * A login stored under an integration id OpenCode no longer registers is dropped and reported
+ * instead: OpenCode can neither use nor log it out.
  */
 export async function readKeyLogins(
   spec: ApiKeyLoginSpec,
   options: { selectRows?: (rows: CredentialRow[]) => CredentialRow[] } = {},
-): Promise<KeyLogin[]> {
+): Promise<{ logins: KeyLogin[]; ignored: string[] }> {
   const vendorRows = (await readCredentialRows(spec.authKeys, { methods: ["key"] })).filter((row) =>
     spec.authKeys.includes(row.integrationId),
   );
-  const rows = options.selectRows ? options.selectRows(vendorRows) : vendorRows;
-  return rows.flatMap((row) => {
+  const ignored = [
+    ...new Set(
+      vendorRows.filter((row) => row.registered === false).map((row) => row.integrationId),
+    ),
+  ].sort();
+  const kept = vendorRows.filter((row) => row.registered !== false);
+  const rows = options.selectRows ? options.selectRows(kept) : kept;
+  const parsed = rows.flatMap((row) => {
     const auth = parseApiKeyLogin(spec, row);
     if (auth.state === "none") return [];
     if (auth.state === "invalid" && spec.skipBrokenLogins) return [];
     return [{ row, auth }];
   });
+  const logins = options.selectRows ? parsed : dedupeKeyLogins(parsed, spec.authKeys);
+  return { logins, ignored };
 }
 
 /**
- * The keys a vendor checks: the env or config key when one is set, else every stored login.
- * `broken` is the error of the first stored login when it is not a usable key and no stored
- * key login is listed (for example an OAuth login of a key-only vendor); vendors that skip
- * broken logins never have one.
+ * A vendor's only stored login is under an integration id OpenCode no longer registers: it
+ * cannot be used, and `opencode auth logout` resolves ids against the registered ones, so it
+ * cannot remove it either.
+ */
+export const IGNORED_LOGIN_NOTE =
+  "This login is stored under an integration id OpenCode no longer has, so `opencode auth logout` cannot remove it. Log in again on the current id.";
+
+/**
+ * The keys a vendor checks: every stored key login when one of them is a usable key (OpenCode
+ * uses its saved login before an environment variable or config key), else the env or config key
+ * when one is set. `broken` is the error of the first stored login when it is not a usable key,
+ * no stored key login is listed and no env or config key is set (for example an OAuth login of a
+ * key-only vendor); vendors that skip broken logins never have one. `ignored` lists the
+ * integration ids of stored logins this plugin skipped because OpenCode no longer registers them.
  */
 export type VendorKeys = {
   envOrConfig: ApiKeyResult | null;
   logins: KeyLogin[];
   broken: string | null;
+  ignored: string[];
 };
 
 export async function readVendorKeys(
@@ -411,15 +476,25 @@ export async function readVendorKeys(
   directory: string,
   options: { selectRows?: (rows: CredentialRow[]) => CredentialRow[] } = {},
 ): Promise<VendorKeys> {
+  const { logins, ignored } = await readKeyLogins(spec, options);
+  if (logins.some(({ auth }) => auth.state === "configured")) {
+    return { envOrConfig: null, logins, broken: null, ignored };
+  }
   const envOrConfig = await resolveApiKeyFromEnvAndConfig(spec, directory);
-  if (envOrConfig) return { envOrConfig, logins: [], broken: null };
-  const logins = await readKeyLogins(spec, options);
-  if (logins.length > 0 || spec.skipBrokenLogins) return { envOrConfig, logins, broken: null };
+  if (envOrConfig) return { envOrConfig, logins: [], broken: null, ignored };
+  // A stranded login is never the fallback row below: it is one of the ignored ones.
+  if (logins.length > 0 || ignored.length > 0 || spec.skipBrokenLogins)
+    return { envOrConfig, logins, broken: null, ignored };
   const first = parseApiKeyLogin(spec, await readApiKeyLoginRow(spec));
-  return { envOrConfig, logins, broken: first.state === "invalid" ? first.error : null };
+  return { envOrConfig, logins, broken: first.state === "invalid" ? first.error : null, ignored };
 }
 
-/** True when the vendor has a key to check, or a broken login to show. */
+/** True when the vendor has a key to check, or a broken or stranded login to show. */
 export function hasVendorKey(keys: VendorKeys): boolean {
-  return keys.envOrConfig !== null || keys.logins.length > 0 || keys.broken !== null;
+  return (
+    keys.envOrConfig !== null ||
+    keys.logins.length > 0 ||
+    keys.broken !== null ||
+    keys.ignored.length > 0
+  );
 }

@@ -15,17 +15,13 @@ export interface FixedWindowProjectionEvidence {
 
 export interface QuotaProviderMatchContext {
   enabledProviders: string[] | "auto";
-  automaticDiscovery?: boolean;
   quotaProviders?: QuotaProviderDefinition[];
   currentProviderID?: string;
 }
 
 export interface QuotaProviderContext {
-  client: {
-    config: {
-      providers: () => Promise<{ data?: { providers: Array<{ id: string }> } }>;
-    };
-  };
+  /** An explicit refresh bypasses cached negative subscription checks. */
+  manualRefresh?: boolean;
   resolveRuntimeProviderIds: RuntimeProviderIdResolver;
   /**
    * The project folder quota is computed for: the git root of the OpenCode location, or the
@@ -43,6 +39,8 @@ export interface QuotaProviderContext {
     cursorIncludedApiUsd?: number;
     cursorBillingCycleStartDay?: number;
     opencodeMonthlyLimit?: number;
+    /** A Sign in with ChatGPT login may use the Codex CLI sign-in's ChatGPT quota. */
+    openaiCodexCliSource?: boolean;
     requestTimeoutMs?: number;
     /** True when the settings file sets providers.checking.requestTimeoutMs (not its default). */
     requestTimeoutMsConfigured?: boolean;
@@ -51,8 +49,6 @@ export interface QuotaProviderContext {
     currentProviderID?: string;
     /** The registered providers not turned off in the settings. */
     enabledProviders: string[];
-    /** The list filters automatic discovery, rather than explicitly enrolling providers. */
-    automaticDiscovery?: boolean;
     quotaProviders?: QuotaProviderDefinition[];
   };
 }
@@ -91,6 +87,9 @@ export interface QuotaProvider {
    * provider names its own; account-neutral caching must be explicit.
    */
   cachePolicy: QuotaProviderCachePolicy;
+
+  /** Minimum time between automatic checks of one login, including model turns and retries. */
+  minIntervalMs?: number;
 
   /** Optional provider match for onlyCurrentModel filtering */
   matchesCurrentModel?: (model: string, context?: QuotaProviderMatchContext) => boolean;

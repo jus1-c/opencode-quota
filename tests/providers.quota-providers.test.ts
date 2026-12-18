@@ -104,16 +104,8 @@ function context(
   availableProviderIds: string[],
   overrides: Partial<QuotaProviderContext["config"]> = {},
 ): QuotaProviderContext {
-  const client = {
-    config: {
-      providers: async () => ({
-        data: { providers: availableProviderIds.map((id) => ({ id })) },
-      }),
-    },
-  };
   return {
-    client,
-    resolveRuntimeProviderIds: createRuntimeProviderIdResolver(client),
+    resolveRuntimeProviderIds: createRuntimeProviderIdResolver(async () => availableProviderIds),
     locationDirectory: NO_PROJECT_DIRECTORY,
     config: {
       anthropicBinaryPath: "claude",
@@ -144,10 +136,6 @@ describe("quota-providers aggregate provider", () => {
     definitions: QuotaProviderDefinition[] = [{ ...remote("tight"), minIntervalMs: 600_000 }],
   ) {
     runtimeMocks.fetchRemoteQuotaProvider.mockResolvedValue(success);
-    const ctx = context(
-      definitions,
-      definitions.map((definition) => definition.providerId),
-    );
     const settings = defaultSettings();
     settings.providers.custom = definitions;
     const loaded = {
@@ -161,7 +149,7 @@ describe("quota-providers aggregate provider", () => {
     const store = createQuotaStore({
       source: () =>
         loadProviderSource({
-          client: ctx.client,
+          listProviderIds: async () => definitions.map((definition) => definition.providerId),
           workspaceRoot: folders.root,
           locationDirectory: folders.root,
           settings: () => loaded,
@@ -210,6 +198,15 @@ describe("quota-providers aggregate provider", () => {
       expect(runtimeMocks.fetchRemoteQuotaProvider).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("rechecks only the changed definition when custom checks have separate intervals", async () => {
+    const tight = { ...remote("tight"), minIntervalMs: 600_000 };
+    const { store, settings } = scheduled([tight, remote("plain")]);
+    await store.refresh({ reason: "poll" });
+    settings.providers.custom = [tight, { ...remote("plain"), url: "https://plain.example/new" }];
+    await store.refresh({ reason: "poll" });
+    expect(requested()).toEqual(["tight", "plain", "plain"]);
+  });
 
   it("keeps the last success, error and failed outcome when a definition is skipped", async () => {
     const { store } = scheduled();
@@ -423,7 +420,7 @@ describe("quota-providers aggregate provider", () => {
 
   it("fails closed when the runtime provider catalog cannot be read", async () => {
     const brokenCatalog = context([remote("stable", "provider-one")], ["provider-one"]);
-    brokenCatalog.client.config.providers = async () => {
+    brokenCatalog.resolveRuntimeProviderIds = async () => {
       throw new Error("catalog unavailable");
     };
     await expect(quotaProvidersProvider.fetch(brokenCatalog)).resolves.toEqual({

@@ -16,11 +16,15 @@ export type FetchError = { message: string; facts?: ErrorFacts };
 /**
  * One account's rows and errors. `name` is its display name, for example
  * "[Claude Work] (active)" or "Copilot (pro)": the rows take their account from it, and it
- * labels the errors in debug details. `login` is the OpenCode login the rows came from.
+ * labels the errors in debug details. `accountLabel` supplies literal row text when the name
+ * is not a legacy group. `login` identifies the login the rows came from.
  */
 export type AccountResult = {
   name: string;
+  accountLabel?: string;
   login?: string;
+  /** This login confirmed that its previous rows no longer apply. */
+  empty?: true;
   rows: ProviderRow[];
   errors: FetchError[];
 };
@@ -140,6 +144,7 @@ export function fetchError(message: string, facts?: ErrorFacts): FetchError {
 
 /** What one login gave: its rows and errors, or null when it had nothing to query. */
 export type LoginFetch = {
+  empty?: true;
   rows: ProviderRow[];
   errors: FetchError[];
   /** The name of a login without an alias of its own, for example "Copilot (pro)". */
@@ -174,6 +179,7 @@ export async function fetchEachLogin<Login extends { row: CredentialRow }>(param
       {
         name: names[index] ?? params.providerName,
         login: row.id,
+        ...(result.empty ? { empty: result.empty } : {}),
         rows: result.rows,
         errors: result.errors,
       },

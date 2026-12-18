@@ -1,6 +1,6 @@
 {
   "name": "@slkiser/opencode-quota",
-  "version": "6.3.0",
+  "version": "6.4.1",
   "packageManager": "pnpm@11.28.9",
   "description": "OpenCode quota & tokens usage with zero context window pollution. Supports GitHub Copilot, OpenAI (Plus/Pro), Google AGY, Z.ai coding plan and more.",
   "type": "module",
@@ -22,7 +22,7 @@
       "types": "./dist/tui.d.ts",
       "default": "./dist/tui.js"
     },
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./dist/gui-experimental/plugin.toml"
   },
   "files": [
     "dist",
@@ -30,7 +30,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "node .github/scripts/clean-dist.mjs && tsc && tsc -p src/gui && node .github/scripts/copy-data.mjs && node .github/scripts/prepare-tui-dist.mjs && node .github/scripts/build-gui.mjs",
+    "build": "node .github/scripts/clean-dist.mjs && tsc && tsc -p src/rune && node .github/scripts/copy-data.mjs && node .github/scripts/prepare-tui-dist.mjs && node .github/scripts/build-jsonc.mjs && node .github/scripts/build-gui.mjs",
     "check": "vp check",
     "format": "vp fmt",
     "lint": "vp lint",
@@ -89,7 +89,6 @@
     "solid-js": "^1.9.12",
     "typescript": "7.0.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
-    "vite-plugin-solid": "2.11.14",
     "vite-plus": "1.4.0",
     "yaml": "^2.9.1"
   },

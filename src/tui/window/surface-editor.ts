@@ -4,6 +4,8 @@
  * moves with its rows; a row moves only among its own provider's rows. Pure.
  */
 import type { ProviderSnapshot, QuotaRow, QuotaSnapshot } from "../../core/types.js";
+import type { SurfaceSettings } from "../../settings/display.js";
+import { DEFAULT_WORDS } from "../../view/format.js";
 import { afterPercent, errorWords, type Place, rowFacts } from "../../view/row-facts.js";
 import {
   type Group,
@@ -15,10 +17,10 @@ import {
   windowFor,
 } from "../../view/select.js";
 import { renameRow, setIn, stepIn } from "../../view/settings-edit.js";
-import type { DisplaySettings, SettingsTab } from "../display.js";
+import type { SettingsTab } from "../display.js";
 
 /** A change of the display settings, as `DisplayStore.edit` makes it. */
-export type SettingsEdit = (settings: DisplaySettings) => DisplaySettings;
+export type SettingsEdit = <T extends SurfaceSettings>(settings: T) => T;
 
 /**
  * One line of the tree: a provider, or one of its rows on a page that shows rows. `detail` is
@@ -75,7 +77,26 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
   const namesKey = surface === "toast" ? "toast" : "sidebar";
   const windowsKey = surface === "statusLine" ? "statusLine" : "collapsed";
 
-  function tree(settings: DisplaySettings): TreeProvider[] {
+  // The Settings tree flattens account headings. Keep the seat beside its Credits row.
+  const seats = new Set(
+    snapshot?.providers.flatMap((provider) =>
+      provider.rows
+        .filter((row) => row.id.startsWith("alibaba-token-plan.team."))
+        .map((row) => row.id),
+    ),
+  );
+  function summary(row: QuotaRow, words = DEFAULT_WORDS, nowMs = 0) {
+    const item = visibleRow(row, {});
+    const place: Place = { words, nowMs, names: "label", percent: "words" };
+    const { name, value, reset } = rowFacts(item, { rows: [item] }, place);
+    const original =
+      ((seats.size > 1 && seats.has(row.id)) || row.providerId.startsWith("ext-")) && row.account
+        ? `${name} (${row.account})`
+        : name;
+    return { original, detail: `${value}${afterPercent(reset, " · ")}` };
+  }
+
+  function tree(settings: SurfaceSettings): TreeProvider[] {
     const { providerOrder, rowOrder } = settings[surface];
     const providers = snapshot?.providers ?? [];
     return ordered(providers, (item) => item.providerId, providerOrder).map((provider) => {
@@ -91,18 +112,22 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
    * The settings with `id` (a provider, or a row within its provider) moved to the index `to`
    * picks in its list of `providers`, the settings' tree; the same object when it stays.
    */
-  function placed(
-    settings: DisplaySettings,
+  function placed<T extends SurfaceSettings>(
+    settings: T,
     providers: readonly TreeProvider[],
     id: string,
     to: (order: readonly string[], from: number, owner?: TreeProvider) => number,
-  ): DisplaySettings {
+  ): T {
     const providerIds = providers.map(({ provider }) => provider.providerId);
     const from = providerIds.indexOf(id);
     if (from >= 0) {
       const index = to(providerIds, from);
       if (index === from) return settings;
-      return setIn(settings, [surface, "providerOrder"], moveTo(providerIds, id, index));
+      return setIn(
+        settings,
+        [surface, "providerOrder"],
+        moveTo(providerIds, id, index, settings[surface].providerOrder),
+      );
     }
     const owner = providers.find((item) => item.rows.some((row) => row.id === id));
     if (!owner) return settings;
@@ -111,7 +136,11 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
     const index = to(rowIds, rowFrom, owner);
     if (index === rowFrom) return settings;
     const path = [surface, "rowOrder", owner.provider.providerId];
-    return setIn(settings, path, moveTo(rowIds, id, index));
+    return setIn(
+      settings,
+      path,
+      moveTo(rowIds, id, index, settings[surface].rowOrder[owner.provider.providerId]),
+    );
   }
 
   /** The provider's window set to the choice `next` picks from its choices and current window. */
@@ -135,18 +164,11 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
 
   return {
     /** The tree's lines, top to bottom: each provider, then its rows on a page that shows rows. */
-    lines(settings: DisplaySettings, nowMs: number): TreeLine[] {
+    lines(settings: SurfaceSettings, nowMs: number): TreeLine[] {
       const shown = settings[surface];
       const names = settings[namesKey].names;
       const windows = settings[windowsKey].window;
       const words = settings.words;
-      const place: Place = { words, nowMs, names: "label", percent: "words" };
-      /** A row's percent and reset as the Web text shows them. */
-      const summary = (row: QuotaRow): string => {
-        const item = visibleRow(row, names);
-        const { value, reset } = rowFacts(item, { rows: [item] }, place);
-        return `${value}${afterPercent(reset, " · ")}`;
-      };
       const off = (id: string) => !shown.show || shown.hidden.includes(id);
       return tree(settings).flatMap(({ provider, rows }) => {
         const { providerId } = provider;
@@ -161,7 +183,7 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
           row: false,
           last: false,
           label: provider.label,
-          detail: error ?? (picked ? summary(picked.row) : ""),
+          detail: error ?? (picked ? summary(picked.row, words, nowMs).detail : ""),
           ...(!withRows && windowChoices(group).length > 0
             ? { window: windowFor(windows, group) }
             : {}),
@@ -170,18 +192,20 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
         };
         if (!withRows) return [providerLine];
         const rowLines = rows.map((row): TreeLine => {
-          const item = visibleRow(row, names);
+          const { original, detail } = summary(row, words, nowMs);
+          const renamed = names[row.id];
           return {
             id: row.id,
             providerId,
             row: true,
             last: row === rows.at(-1),
-            label: item.label,
-            detail: item.named
-              ? `was "${row.label}"`
-              : row.prominence === "supplementary" && words.detail !== "detailed"
-                ? "only with all rows"
-                : summary(row),
+            label: renamed ?? original,
+            detail:
+              renamed !== undefined
+                ? `was "${original}"`
+                : row.prominence === "supplementary" && words.detail !== "detailed"
+                  ? "only with all rows"
+                  : detail,
             hidden: shown.hidden.includes(row.id),
             muted: off(row.id) || shown.hidden.includes(providerId),
           };
@@ -221,7 +245,7 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
     },
 
     /** The windows a provider's ‹ › steps through; none where `cycleWindow` does nothing. */
-    windowChoices(providerId: string, settings: DisplaySettings): WindowChoice[] {
+    windowChoices(providerId: string, settings: SurfaceSettings): WindowChoice[] {
       const provider = snapshot?.providers.find((item) => item.providerId === providerId);
       if (withRows || !provider) return [];
       return windowChoices(shownGroup(provider, settings[surface].hidden));
@@ -263,7 +287,7 @@ export function surfaceEditor(surface: Surface, snapshot?: QuotaSnapshot) {
       const row = withRows ? all.find((item) => item.id === id) : undefined;
       if (!row) return undefined;
       return {
-        hint: `Type a new name, then enter · enter with nothing typed = its own name ("${row.label}") · esc stop`,
+        hint: `Type a new name, then enter · enter with nothing typed = its own name ("${summary(row).original}") · esc stop`,
         apply:
           (text: string): SettingsEdit =>
           (next) =>
@@ -298,8 +322,18 @@ export function dropIndex(from: number, heights: readonly number[], pointer: num
   return from;
 }
 
-function moveTo(order: readonly string[], id: string, index: number): string[] {
+function moveTo(
+  order: readonly string[],
+  id: string,
+  index: number,
+  saved: readonly string[] = [],
+): string[] {
   const next = order.filter((item) => item !== id);
   next.splice(index, 0, id);
+  // Refill only visible slots. Missing accounts and providers keep their saved positions.
+  const visible = new Set(order);
+  saved.forEach((item, slot) => {
+    if (!visible.has(item)) next.splice(slot, 0, item);
+  });
   return next;
 }

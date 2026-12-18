@@ -6,8 +6,9 @@ import { resolve } from "node:path";
 import type { ProviderSourceHost } from "../core/provider-source.js";
 import { loadSettings } from "../settings/index.js";
 import { offProviderId, PROVIDER_IDS } from "../settings/schema.js";
-import { hasAnthropicCredentialsConfigured } from "./anthropic.js";
+import { hasAnthropicCredentialsConfigured, readAnthropicLogins } from "./anthropic.js";
 import { API_KEY_VENDORS, resolveApiKeyLogin } from "./api-key-resolver.js";
+import { claudeAgentConfigDirs } from "./claude-agent-config.js";
 import {
   buildCliShowJson,
   buildCliShowText,
@@ -15,7 +16,7 @@ import {
   type CliReport,
 } from "./cli-reports.js";
 import { findGitWorktreeRoot } from "./config-file-utils.js";
-import type { QuotaProviderContext } from "./entries.js";
+import { externalProviderId } from "./external-sources.js";
 import { usePricingSettings } from "./modelsdev-pricing.js";
 import { createSqliteCredentialSource } from "./opencode-auth-sqlite.js";
 import { bindCredentialSource } from "./opencode-auth.js";
@@ -147,9 +148,23 @@ function parseArgs(command: CliCommand, argv: string[]): ParsedArgs {
 async function loadCliAuthenticatedProviderIds(
   anthropicBinaryPath: string,
   directory: string,
+  options: { skipClaudeCliProbe?: boolean } = {},
 ): Promise<string[]> {
+  let configDirs: Array<string | undefined> | undefined;
+  if (!options.skipClaudeCliProbe) {
+    try {
+      configDirs = await claudeAgentConfigDirs(directory);
+    } catch {
+      configDirs = undefined;
+    }
+  }
   const [anthropicConfigured, kimiGlobalAuth, kimiCnAuth, consoleAuth] = await Promise.all([
-    hasAnthropicCredentialsConfigured({ binaryPath: anthropicBinaryPath }),
+    options.skipClaudeCliProbe
+      ? readAnthropicLogins().then(
+          (logins) => logins.length > 0,
+          () => false,
+        )
+      : hasAnthropicCredentialsConfigured({ binaryPath: anthropicBinaryPath, configDirs }),
     resolveApiKeyLogin(API_KEY_VENDORS["kimi-code-plan-global"], directory),
     resolveApiKeyLogin(API_KEY_VENDORS["kimi-code-plan-cn"], directory),
     resolveOpenCodeConsoleAuth(),
@@ -167,30 +182,28 @@ async function loadCliAuthenticatedProviderIds(
  * OpenCode's provider list without OpenCode: its config files that count for `directory`, plus
  * the CLI logins.
  */
-export function createCliQuotaClient(params: {
+export function createCliProviderIdLoader(params: {
   directory: string;
   anthropicBinaryPath: string;
-}): QuotaProviderContext["client"] {
+}): ProviderSourceHost["listProviderIds"] {
   let providerIdsPromise: Promise<string[]> | undefined;
 
-  return {
-    config: {
-      providers: async () => {
-        providerIdsPromise ??= (async () => {
-          const [configuredIds, authenticatedIds] = await Promise.all([
-            loadConfiguredProviderIds(params.directory),
-            loadCliAuthenticatedProviderIds(params.anthropicBinaryPath, params.directory),
-          ]);
-          return [...new Set([...configuredIds, ...authenticatedIds])];
-        })();
-        const ids = await providerIdsPromise;
-        return {
-          data: {
-            providers: ids.map((id) => ({ id })),
-          },
-        };
-      },
-    },
+  return () => {
+    providerIdsPromise ??= (async () => {
+      const configuredIds = await loadConfiguredProviderIds(params.directory);
+      // A Claude CLI login belongs to the declared runtime. Stored OpenCode OAuth logins
+      // still contribute their own Anthropic provider.
+      const skipClaudeCliProbe =
+        configuredIds.some((id) => id === "claude-agent" || id === "claude-code") &&
+        !configuredIds.includes("anthropic");
+      const authenticatedIds = await loadCliAuthenticatedProviderIds(
+        params.anthropicBinaryPath,
+        params.directory,
+        { skipClaudeCliProbe },
+      );
+      return [...new Set([...configuredIds, ...authenticatedIds])];
+    })();
+    return providerIdsPromise;
   };
 }
 
@@ -203,10 +216,13 @@ function withOnlyProvider(
   const loaded = host.settings();
   const providers = {
     ...loaded.settings.providers,
-    off: PROVIDER_IDS.filter((id) => id !== offProviderId(providerId)),
+    off: [
+      ...PROVIDER_IDS.filter((id) => id !== offProviderId(providerId)),
+      ...loaded.settings.providers.off.filter((id) => id === "external" || id.startsWith("ext-")),
+    ],
   };
   const only = { ...loaded, settings: { ...loaded.settings, providers } };
-  return { ...host, settings: () => only };
+  return { ...host, onlyProviderId: providerId, settings: () => only };
 }
 
 function writeLine(stream: Pick<NodeJS.WriteStream, "write">, message: string): void {
@@ -226,17 +242,19 @@ async function runCliReport(params: {
   stderr: Pick<NodeJS.WriteStream, "write">;
   providers: ProviderSourceHost["providers"];
 }): Promise<number> {
-  const unbind = bindCredentialSource(createSqliteCredentialSource());
+  // The folder the command runs in stands for OpenCode's session folder.
+  const locationDirectory = resolve(params.cwd);
+  const unbind = bindCredentialSource(
+    createSqliteCredentialSource({ directory: locationDirectory }),
+  );
   let unbindPricingSettings = () => {};
   try {
-    // The folder the command runs in stands for OpenCode's session folder.
-    const locationDirectory = resolve(params.cwd);
     const workspaceRoot = findGitWorktreeRoot(locationDirectory) ?? locationDirectory;
     // The terminal reads the settings as they are; only OpenCode writes the v5 conversion.
     const loaded = await loadSettings({ projectDir: workspaceRoot });
     unbindPricingSettings = usePricingSettings(() => loaded.settings.providers.pricing);
     const host: ProviderSourceHost = {
-      client: createCliQuotaClient({
+      listProviderIds: createCliProviderIdLoader({
         directory: locationDirectory,
         anthropicBinaryPath: loaded.settings.providers.anthropic.binaryPath,
       }),
@@ -283,7 +301,10 @@ async function runCliCommand(
     return 0;
   }
 
-  const providerId = parsed.providerId ? getCanonicalQuotaProviderId(parsed.providerId) : undefined;
+  const providerId = parsed.providerId
+    ? (getCanonicalQuotaProviderId(parsed.providerId) ??
+      (await externalProviderId(parsed.providerId)))
+    : undefined;
   if (parsed.providerId && !providerId) {
     writeLine(stderr, `Unknown provider: ${parsed.providerId}`);
     return 1;

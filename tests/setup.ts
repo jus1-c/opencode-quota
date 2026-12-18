@@ -37,10 +37,15 @@ vi.mock("node:os", async (importOriginal) => {
 
 const CREDENTIAL_ENV_SUFFIXES = ["_KEY", "_TOKEN", "_SECRET", "_COOKIE", "_PASSWORD"];
 const CREDENTIAL_ENV_NAMES = [
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_SECURESTORAGE_CONFIG_DIR",
   "CURSOR_ACP_HOME_DIR",
   "GOOGLE_APPLICATION_CREDENTIALS",
   "GOOGLE_CLOUD_PROJECT",
   "GOOGLE_CLOUD_PROJECT_ID",
+  // The OpenAI provider falls back to the Codex CLI's own sign-in; a developer's real one must
+  // not change what the tests see.
+  "CODEX_HOME",
 ];
 for (const key of Object.keys(process.env)) {
   const upperKey = key.toUpperCase();

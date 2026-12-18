@@ -1,9 +1,12 @@
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { loadProviderSource } from "../src/core/provider-source.js";
+import { createQuotaStore } from "../src/core/store.js";
 import {
   __resetOpenCodeGoNotSubscribedForTests,
   opencodeGoProvider,
 } from "../src/providers/opencode-go.js";
+import { defaultSettings } from "../src/settings/schema.js";
 import type { CredentialDatabaseRow } from "./helpers/credential-database.js";
 import { NO_PROJECT_DIRECTORY } from "./helpers/opencode-folders.js";
 import {
@@ -40,13 +43,17 @@ const USAGE_ROWS = [
   ["opencode-go.monthly", null, "Monthly", "month", 20, "2026-11-01T04:00:00.000Z"],
 ];
 
+const CONSOLE_ACCESS_START = "2026-10-01T00:00:00.000Z";
+const CONSOLE_WEEK_START = "2026-10-26T12:00:00.000Z";
+
 /** The Console's Go meters: string microcents, a spent zero limit, the plan end as fallback reset. */
 const CONSOLE_REPLY = {
   access: {
+    startsAt: CONSOLE_ACCESS_START,
     endsAt: "2026-11-02T12:00:00Z",
     meters: {
       fiveHour: { limitMicroCents: 1000, usedMicroCents: "250", resetsAt: "2026-10-10T15:00:00Z" },
-      week: { limitMicroCents: 0, usedMicroCents: 5 },
+      week: { limitMicroCents: 0, usedMicroCents: 5, startsAt: CONSOLE_WEEK_START },
       month: { limitMicroCents: 1000, usedMicroCents: 500, resetsAt: "2026-11-01T00:00:00Z" },
     },
   },
@@ -102,7 +109,61 @@ describe("OpenCode Go with the Console sign-in", () => {
     expect(requestHeader(init, "x-org-id")).toBe("wrk_1");
     expect(fetched.error).toBeUndefined();
     expect(rowSummary(fetched.rows)).toEqual(CONSOLE_ROWS);
+    expect(fetched.rows[0]).not.toHaveProperty("windowStartedAt");
+    expect(fetched.rows[1]?.windowStartedAt).toBe(CONSOLE_WEEK_START);
+    expect(fetched.rows[2]?.windowStartedAt).toBe(CONSOLE_ACCESS_START);
     expect(fetched.rowLogins).toEqual(["console:go", "console:go", "console:go"]);
+  });
+
+  it("prefers the monthly meter's start over the plan start", async () => {
+    world.storeLogins([consoleLogin()]);
+    const monthStart = "2026-10-15T00:00:00.000Z";
+    fakeHttp(() => ({
+      ...CONSOLE_REPLY,
+      access: {
+        ...CONSOLE_REPLY.access,
+        meters: {
+          ...CONSOLE_REPLY.access.meters,
+          month: { ...CONSOLE_REPLY.access.meters.month, startsAt: monthStart },
+        },
+      },
+    }));
+
+    const fetched = await fetchRows(opencodeGoProvider);
+
+    expect(fetched.rows[2]?.windowStartedAt).toBe(monthStart);
+  });
+
+  it("ignores an invalid start and still falls back for the month", async () => {
+    world.storeLogins([consoleLogin()]);
+    fakeHttp(() => ({
+      ...CONSOLE_REPLY,
+      access: {
+        ...CONSOLE_REPLY.access,
+        meters: {
+          ...CONSOLE_REPLY.access.meters,
+          week: { ...CONSOLE_REPLY.access.meters.week, startsAt: "not-a-date" },
+          month: { ...CONSOLE_REPLY.access.meters.month, startsAt: "not-a-date" },
+        },
+      },
+    }));
+
+    const fetched = await fetchRows(opencodeGoProvider);
+
+    expect(fetched.rows[1]).not.toHaveProperty("windowStartedAt");
+    expect(fetched.rows[2]?.windowStartedAt).toBe(CONSOLE_ACCESS_START);
+  });
+
+  it("ignores an invalid plan start when the month has none", async () => {
+    world.storeLogins([consoleLogin()]);
+    fakeHttp(() => ({
+      ...CONSOLE_REPLY,
+      access: { ...CONSOLE_REPLY.access, startsAt: "not-a-date" },
+    }));
+
+    const fetched = await fetchRows(opencodeGoProvider);
+
+    expect(fetched.rows[2]).not.toHaveProperty("windowStartedAt");
   });
 
   it("reads a null Console body as no Go plan without asking the API key", async () => {
@@ -278,7 +339,7 @@ describe("OpenCode Go with an API key", () => {
     expect(JSON.stringify(fetched)).not.toContain("go-key");
   });
 
-  it("does not ask again for a key without a Go plan, until the key changes", async () => {
+  it("stops suppressing repeated background probes when the key changes", async () => {
     process.env.OPENCODE_API_KEY = "free-key";
     const http = fakeHttp(() => notSubscribedReply());
 
@@ -315,6 +376,103 @@ describe("OpenCode Go with an API key", () => {
 
     expect(http).toHaveBeenCalledTimes(2);
   });
+});
+
+function goStore() {
+  return createQuotaStore({
+    source: () =>
+      loadProviderSource({
+        listProviderIds: async () => [],
+        workspaceRoot: world.root,
+        locationDirectory: world.root,
+        settings: () => ({
+          settings: defaultSettings(),
+          path: "settings.jsonc",
+          exists: true,
+          issues: [],
+          fromFile: [],
+          notRead: [],
+        }),
+        providers: () => [opencodeGoProvider],
+      }),
+    log: () => {},
+  });
+}
+
+describe("OpenCode Go subscription checks", () => {
+  it("rechecks a newly subscribed env key on manual refresh", async () => {
+    process.env.OPENCODE_API_KEY = "same-key";
+    let subscribed = false;
+    const http = fakeHttp(() => (subscribed ? USAGE_REPLY : notSubscribedReply()));
+    const store = goStore();
+    try {
+      expect((await store.refresh({ reason: "manual" })).providers[0]?.rows).toEqual([]);
+      subscribed = true;
+      const next = await store.refresh({ reason: "manual" });
+      expect(rowSummary(next.providers[0]?.rows ?? [])).toEqual(USAGE_ROWS);
+      expect(http).toHaveBeenCalledTimes(2);
+    } finally {
+      await store.dispose();
+    }
+  });
+
+  it("automatically retries a stored key after the negative cache expires", async () => {
+    world.storeLogins([keyLogin("same", "opencode-go", "same-key")]);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      let subscribed = false;
+      const http = fakeHttp(() => (subscribed ? USAGE_REPLY : notSubscribedReply()));
+      await fetchRows(opencodeGoProvider);
+      subscribed = true;
+      expect((await fetchRows(opencodeGoProvider)).empty).toBe(true);
+      clock.mockReturnValue(Date.now() + 5 * 60_000);
+      expect((await fetchRows(opencodeGoProvider)).rows).toHaveLength(3);
+      expect(http).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([false, true])(
+    "clears an empty login and keeps only failed rows stale (third success: %s)",
+    async (third) => {
+      const names = third ? ["Free", "Down", "Paid"] : ["Free", "Down"];
+      world.storeLogins(names.map((name) => keyLogin(name, "opencode-go", name, { label: name })));
+      let initial = true;
+      fakeHttp((_url, init) => {
+        if (initial) return USAGE_REPLY;
+        const auth = requestHeader(init, "Authorization");
+        if (auth === "Bearer Free") return notSubscribedReply();
+        if (auth === "Bearer Down") return new Response("unavailable", { status: 503 });
+        return {
+          usage: { ...USAGE_REPLY.usage, rolling: { ...USAGE_REPLY.usage.rolling, percent: 50 } },
+        };
+      });
+      const store = goStore();
+      try {
+        expect((await store.refresh({ reason: "manual" })).providers[0]?.rows).toHaveLength(
+          names.length * 3,
+        );
+        initial = false;
+        const provider = (await store.refresh({ reason: "manual" })).providers[0];
+        expect(provider?.error?.code).toBe("provider_error");
+        expect(
+          provider?.rows
+            .filter((row) => row.window === "five_hour")
+            .map((row) => [row.account, row.percentRemaining]),
+        ).toEqual(
+          third
+            ? [
+                ["Paid", 50],
+                ["Down", 87.5],
+              ]
+            : [["Down", 87.5]],
+        );
+      } finally {
+        await store.dispose();
+      }
+    },
+  );
 });
 
 describe("OpenCode Go with stored keys", () => {

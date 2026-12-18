@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 import { CURSOR_MODEL_COSTS } from "../.github/scripts/upstream-plugins/cursor-opencode-provider/dist/pricing-data.js";
 import {
@@ -6,14 +8,17 @@ import {
   resolveCursorModel,
 } from "../src/lib/cursor-pricing.js";
 import { lookupCost, usePricingSettings } from "../src/lib/modelsdev-pricing.js";
+import { loadConfiguredUsagePrices } from "../src/lib/opencode-usage-pricing.js";
 import { priceMessage, resolvePricingKey } from "../src/lib/pricing-key.js";
+import { useOpencodeFolders } from "./helpers/opencode-folders.js";
 import { SHIPPED_PRICE_LIST } from "./helpers/shipped-price-list.js";
 
 // Price not confirmed, so these stay unknown: models.dev rates differ from Cursor's for the
 // Gemini 3.6 Flash and GLM 5.3 Flash ids, and the Muse models (meta) are not in the snapshot.
 const CURSOR_UPSTREAM_INTENTIONALLY_UNKNOWN_MODELS = new Set<string>([
   "gemini-3.6-flash",
-  "glm-5.3-flash",
+  "glm-5p3-flash",
+  "muse-ember-1.1",
   "muse-spark-1.3",
   "muse-wonder-1.0",
 ]);
@@ -67,6 +72,13 @@ describe("resolvePricingKey snapshot coverage", () => {
     ["cursor", "cursor/composer-2fast", null],
     ["cursor", "cursor/composer-2-fast-thinking", null],
     ["cursor", "cursor/composer-3", null],
+    ["cursor", "glm-5.3-flash", null],
+    ["cursor", "glm-5p3", "zai/glm-5.3"],
+    ["cursor", "gemini-4-neon", "google/gemini-4-neon"],
+    ["cursor", "gpt-6.2-astra", "openai/gpt-6.2-astra"],
+    ["cursor", "gpt-6.2-astra-1m-fast", "cursor/gpt-6.2-astra-fast"],
+    ["cursor", "gpt-6.3-astra-1m", "openai/gpt-6.3-astra"],
+    ["cursor", "gpt-6.3-astra-1m-fast", "cursor/gpt-6.3-astra-fast"],
     ["cursor", "gpt-5.4-high", "openai/gpt-5.4"],
     ["cursor", "cursor/sonnet-4.6-thinking", "anthropic/claude-sonnet-4-6"],
     ["cursor", "cursor/claude-4.5-sonnet", "anthropic/claude-sonnet-4-5"],
@@ -101,13 +113,17 @@ describe("resolvePricingKey snapshot coverage", () => {
       cache_read: number;
       cache_write?: number;
     };
-    const upstream: Record<string, UpstreamRates & { context_over_200k?: UpstreamRates }> =
-      CURSOR_MODEL_COSTS;
+    const upstream: Record<
+      string,
+      UpstreamRates & {
+        context_over_200k?: UpstreamRates;
+        tiers?: readonly { tier: { type: string; size: number } }[];
+      }
+    > = CURSOR_MODEL_COSTS;
     const stale = [...CURSOR_UPSTREAM_INTENTIONALLY_UNKNOWN_MODELS].filter((id) => !upstream[id]);
     expect(stale, "Remove ids upstream no longer prices from the unknown list").toEqual([]);
 
-    // Each token kind at its own rate. At most 200k tokens of prompt is the base tier; over
-    // 200k, Cursor bills a model with a long-context tier at rates no price here holds.
+    // Keep the 200k cases for every model and check each published tier boundary too.
     const base = {
       input: 70_000,
       output: 30_000,
@@ -134,13 +150,26 @@ describe("resolvePricingKey snapshot coverage", () => {
       const key = lookupCursorLocalCost(modelID)
         ? `cursor/${modelID}`
         : `${alias?.providerHint}/${alias?.modelHint}`;
-      const expected = CURSOR_UPSTREAM_INTENTIONALLY_UNKNOWN_MODELS.has(modelID)
-        ? ["unknown", "unknown"]
-        : [
-            `${key} $${usd(rates, base).toFixed(9)}`,
-            rates.context_over_200k ? "unpriced" : `${key} $${usd(rates, long).toFixed(9)}`,
-          ];
-      const actual = [base, long].map((tokens) => outcome(priceMessage(source, tokens)));
+      const threshold = rates.context_over_200k
+        ? 200_000
+        : rates.tiers?.find(({ tier }) => tier.type === "context")?.tier.size;
+      const cases = [base, long];
+      if (threshold !== undefined) {
+        const boundary = {
+          ...base,
+          input: threshold - 30_000,
+          cache_read: 20_000,
+          cache_write: 10_000,
+        };
+        cases.push(boundary, { ...boundary, cache_write: boundary.cache_write + 1 });
+      }
+      const expected = cases.map((tokens) => {
+        if (CURSOR_UPSTREAM_INTENTIONALLY_UNKNOWN_MODELS.has(modelID)) return "unknown";
+        const prompt = tokens.input + tokens.cache_read + tokens.cache_write;
+        if (threshold !== undefined && prompt > threshold) return "unpriced";
+        return `${key} $${usd(rates, tokens).toFixed(9)}`;
+      });
+      const actual = cases.map((tokens) => outcome(priceMessage(source, tokens)));
       if (actual.join() !== expected.join()) {
         failures.push(`${modelID} -> ${actual.join(", ")} instead of ${expected.join(", ")}`);
       }
@@ -159,10 +188,35 @@ describe("resolvePricingKey snapshot coverage", () => {
     },
   );
 
-  it("prices -1m ids at the base rate only where Cursor documents no long-context surcharge", () => {
+  it.each([
+    ["claude-haiku-5-5-1m", 100_000],
+    ["gemini-3.1-pro", 200_000],
+    ["grok-4.7", 256_000],
+    ["grok-4.7-fast", 256_000],
+    ["gpt-5.6-sol-1m", 272_000],
+    ["gpt-6.2-astra-1m-fast", 272_000],
+    ["gpt-6.3-astra-1m", 272_000],
+    ["gpt-6.3-astra-1m-fast", 272_000],
+  ] as const)("prices %s through its prompt threshold of %i tokens", (modelID, input) => {
+    const source = { providerID: "cursor", modelID };
+    const tokens = { input, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 };
+    expect(priceMessage(source, tokens).kind).toBe("priced");
+    expect(priceMessage(source, { ...tokens, cache_read: 1 }).kind).toBe("unpriced");
+  });
+
+  it.each(["muse-ember-1.1", "muse-ember-1.1-1m"])(
+    "recognizes %s as unpriced despite Cursor's promotional zero rates",
+    (modelID) => {
+      expect(resolveCursorModel(modelID)).toEqual({ kind: "unpriced" });
+      expect(pricedKey("cursor", modelID)).toBeNull();
+    },
+  );
+
+  it("resolves supported -1m ids to the same model as their base id", () => {
     const sameRate = [
       "claude-fable-5",
       "claude-fable-5-1",
+      "claude-fable-5-2",
       "claude-haiku-5-5",
       "claude-opus-4-6",
       "claude-opus-4-7",
@@ -178,6 +232,13 @@ describe("resolvePricingKey snapshot coverage", () => {
       "gpt-5.6-luna",
       "gpt-5.6-sol",
       "gpt-5.6-terra",
+      "gpt-6-astra",
+      "gpt-6-luna",
+      "gpt-6-sol",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
       "kimi-k3",
     ];
     for (const base of sameRate) {
@@ -279,4 +340,134 @@ describe("priceMessage", () => {
       kind: "unknown",
     });
   });
+});
+
+describe("configured Usage prices", () => {
+  const folders = useOpencodeFolders();
+  const directory = join(folders.root, "repo", "app");
+  const configPath = join(directory, "opencode.jsonc");
+  const source = { providerID: "team-gateway", modelID: "demo/model" };
+  const cost = { input: 2, output: 6, cache: { read: 0.5, write: 0 } };
+  const tokens = {
+    input: 1_000_000,
+    output: 100_000,
+    reasoning: 50_000,
+    cache_read: 2_000_000,
+    cache_write: 100_000,
+  };
+  const config = (value: unknown) => ({
+    providers: {
+      "team-gateway": { models: { "demo/model": { modelID: "wire-model", cost: value } } },
+    },
+  });
+  function writeConfig(path: string, value: unknown): void {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(value));
+  }
+
+  it("overrides a cached catalog hit without changing another provider or the catalog baseline", async () => {
+    usePricingSettings(() => ({ source: "bundled", autoRefreshDays: 7 }));
+    const official = { providerID: "openai", modelID: "gpt-5" };
+    const other = { providerID: "github-copilot", modelID: "gpt-5" };
+    const catalog = priceMessage(official, tokens);
+    const otherCatalog = priceMessage(other, tokens);
+    expect(catalog.kind).toBe("priced");
+    writeConfig(configPath, { providers: { openai: { models: { "gpt-5": { cost } } } } });
+    const configuredPrices = await loadConfiguredUsagePrices(directory);
+    expect(priceMessage(official, tokens, { configuredPrices })).toMatchObject({
+      kind: "priced",
+      usd: expect.closeTo(3.9, 9),
+    });
+    expect(priceMessage(other, tokens, { configuredPrices })).toEqual(otherCatalog);
+    expect(priceMessage(official, tokens)).toEqual(catalog);
+  });
+
+  it.each([
+    { providerID: "team-gateway", modelID: "demo/model", configured: true },
+    { providerID: "Team-Gateway", modelID: "demo/model", configured: false },
+    { providerID: "team-gateway", modelID: "Demo/model", configured: false },
+    { providerID: "team-gateway", modelID: "wire-model", configured: false },
+  ])(
+    "joins only the exact local tuple $providerID/$modelID",
+    async ({ providerID, modelID, configured }) => {
+      writeConfig(configPath, config(cost));
+      const configuredPrices = await loadConfiguredUsagePrices(directory);
+      const original = { providerID, modelID };
+      expect(priceMessage(original, tokens, { configuredPrices })).toEqual(
+        configured
+          ? expect.objectContaining({
+              kind: "priced",
+              key: { provider: providerID, model: modelID },
+            })
+          : priceMessage(original, tokens),
+      );
+    },
+  );
+
+  it.each([
+    { cost: { input: 0, output: 0 }, usd: 0, savings: 0 },
+    { cost: { input: 2, output: 6 }, usd: 2.9, savings: 4 },
+  ])("keeps zero and missing cache prices explicit ($usd USD)", async (item) => {
+    writeConfig(configPath, config(item.cost));
+    const configuredPrices = await loadConfiguredUsagePrices(directory);
+    expect(priceMessage(source, tokens, { configuredPrices })).toMatchObject({
+      kind: "priced",
+      usd: expect.closeTo(item.usd, 9),
+      cacheSavingsUsd: item.savings,
+      byKind: {
+        reasoning: expect.closeTo((tokens.reasoning * item.cost.output) / 1_000_000, 12),
+        cache_read: 0,
+        cache_write: 0,
+      },
+    });
+  });
+
+  it.each([
+    { label: "[]", cost: [] },
+    {
+      label: "no matching tier or base",
+      cost: [{ ...cost, tier: { type: "context", size: 4_000_000 } }],
+    },
+  ])("keeps $label unpriced despite catalog and model-map prices", async (item) => {
+    usePricingSettings(() => ({ source: "bundled", autoRefreshDays: 7 }));
+    const official = { providerID: "openai", modelID: "gpt-5" };
+    expect(priceMessage(official, tokens).kind).toBe("priced");
+    writeConfig(configPath, {
+      providers: { openai: { models: { "gpt-5": { cost: item.cost } } } },
+    });
+    const configuredPrices = await loadConfiguredUsagePrices(directory);
+    expect(
+      priceMessage(official, tokens, {
+        configuredPrices,
+        modelMap: { "gpt-5": "anthropic/claude-opus-4-5" },
+      }),
+    ).toEqual({ kind: "unpriced", key: { provider: "openai", model: "gpt-5" } });
+  });
+
+  it.each([
+    { prompt: 99, inputRate: 2, outputRate: 3 },
+    { prompt: 100, inputRate: 2, outputRate: 3 },
+    { prompt: 101, inputRate: 10, outputRate: 0 },
+    { prompt: 201, inputRate: 20, outputRate: 0 },
+  ])(
+    "uses the first largest strictly exceeded tier at $prompt tokens including caches",
+    async ({ prompt, inputRate, outputRate }) => {
+      writeConfig(
+        configPath,
+        config([
+          { input: 20, output: 0, tier: { type: "context", size: 200 } },
+          { input: 2, output: 3 },
+          { input: 10, output: 0, tier: { type: "context", size: 100 } },
+          { input: 999, output: 0, tier: { type: "context", size: 200 } },
+          { input: 777, output: 999 },
+        ]),
+      );
+      const configuredPrices = await loadConfiguredUsagePrices(directory);
+      const tierTokens = { ...tokens, input: prompt - 50, cache_read: 30, cache_write: 20 };
+      expect(priceMessage(source, tierTokens, { configuredPrices })).toMatchObject({
+        kind: "priced",
+        usd: expect.closeTo((tierTokens.input * inputRate) / 1_000_000 + 0.15 * outputRate, 12),
+      });
+    },
+  );
 });

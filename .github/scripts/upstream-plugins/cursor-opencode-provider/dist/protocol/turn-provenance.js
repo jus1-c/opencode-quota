@@ -38,10 +38,16 @@ function appendCapped(value, delta) {
     return value.length < MAX_TEXT_CHARS ? (value + delta).slice(0, MAX_TEXT_CHARS) : value;
 }
 function hasContent(step) {
-    return step.toolCallIds.length > 0 || !!step.text || !!step.textWithReasoning;
+    return step.toolCallIds.length > 0 || !!step.text || !!step.textWithReasoning || !!step.settledToolNotice;
 }
 function copyStep(step) {
-    return { toolCallIds: [...step.toolCallIds], text: step.text, textWithReasoning: step.textWithReasoning };
+    return {
+        toolCallIds: [...step.toolCallIds],
+        text: step.text,
+        textWithReasoning: step.textWithReasoning,
+        ...(step.settledToolNotice ? { settledToolNotice: step.settledToolNotice } : {}),
+        ...(step.imported ? { imported: true } : {}),
+    };
 }
 function contentEntry(sessionKey, conversationId) {
     const entry = entryFor(sessionKey, conversationId);
@@ -52,6 +58,8 @@ function contentEntry(sessionKey, conversationId) {
         entry.toolCallIds = [];
         entry.text = "";
         entry.textWithReasoning = "";
+        delete entry.settledToolNotice;
+        delete entry.imported;
     }
     return entry;
 }
@@ -98,11 +106,40 @@ export function resumeEmittedStep(sessionKey, conversationId) {
 }
 /**
  * Bind provenance to the conversation a Run was opened on. A reminted
- * conversation starts with an empty record, so it never inherits the previous
- * conversation's steps.
+ * conversation can recognize the latest assistant step it actually imported.
  */
-export function trackTurnProvenance(sessionKey, conversationId) {
-    entryFor(sessionKey, conversationId);
+export function trackTurnProvenance(sessionKey, conversationId, imported) {
+    const entry = entryFor(sessionKey, conversationId);
+    if (imported) {
+        entry.text = appendCapped("", normalizeText(imported.text));
+        entry.textWithReasoning = entry.text;
+        entry.toolCallIds = imported.toolCallIds.slice(0, MAX_TOOL_CALL_IDS);
+        entry.imported = true;
+    }
+}
+/** Tool results reached Cursor, or a checkpoint now holds every one it received. */
+export function noteUnsavedResults(sessionKey, conversationId, unsaved) {
+    const entry = entryFor(sessionKey, conversationId);
+    if (unsaved)
+        entry.unsavedResults = true;
+    else
+        delete entry.unsavedResults;
+}
+/** The turn ended: results still unsaved now stay outside the conversation's checkpoint. */
+export function endTurnResults(sessionKey, conversationId) {
+    const entry = provenanceBySession.get(sessionKey);
+    if (entry?.conversationId !== conversationId || !entry.unsavedResults)
+        return;
+    delete entry.unsavedResults;
+    entry.checkpointIncomplete = true;
+}
+export function recordSettledToolNotice(sessionKey, conversationId, notice) {
+    const entry = entryFor(sessionKey, conversationId);
+    const text = normalizeText(notice);
+    if (entry.settledToolNotice === text)
+        return false;
+    entry.settledToolNotice = text;
+    return true;
 }
 export function getTurnProvenance(sessionKey) {
     const entry = provenanceBySession.get(sessionKey);
@@ -113,6 +150,8 @@ export function getTurnProvenance(sessionKey) {
         ...copyStep(entry),
         ...(entry.unfinished ? { unfinished: true } : {}),
         ...(entry.unfinished && entry.previous ? { previous: copyStep(entry.previous) } : {}),
+        ...(entry.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
+        ...(entry.unsavedResults ? { unsavedResults: true } : {}),
     };
 }
 export function restoreTurnProvenance(sessionKey, value) {
@@ -121,6 +160,8 @@ export function restoreTurnProvenance(sessionKey, value) {
         ...copyStep(value),
         ...(value.unfinished ? { unfinished: true } : {}),
         ...(value.unfinished && value.previous ? { previous: copyStep(value.previous) } : {}),
+        ...(value.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
+        ...(value.unsavedResults ? { unsavedResults: true } : {}),
         stepPending: false,
     });
 }
@@ -142,6 +183,10 @@ function parseStep(value) {
         textWithReasoning: typeof value.textWithReasoning === "string"
             ? value.textWithReasoning.slice(0, MAX_TEXT_CHARS)
             : "",
+        ...(typeof value.settledToolNotice === "string"
+            ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
+            : {}),
+        ...(value.imported === true ? { imported: true } : {}),
     };
 }
 export function parseTurnProvenance(raw) {
@@ -158,6 +203,8 @@ export function parseTurnProvenance(raw) {
             ...parseStep(value),
             ...(unfinished ? { unfinished } : {}),
             ...(previous ? { previous } : {}),
+            ...(value.checkpointIncomplete === true ? { checkpointIncomplete: true } : {}),
+            ...(value.unsavedResults === true ? { unsavedResults: true } : {}),
         };
     }
     catch {
@@ -202,15 +249,16 @@ export function detectForeignHistory(input) {
     if (toolCallIds.length === 0 && !text)
         return undefined;
     const host = { toolCallIds, text: text.slice(0, MAX_TEXT_CHARS), textWithReasoning: textWithReasoning.slice(0, MAX_TEXT_CHARS) };
+    const matchesStep = (step) => (toolCallIds.length === 0 && step.settledToolNotice === textWithReasoning) || sameStep(step, host);
     // Compare against the latest step only: a foreign "Done." must not match an
     // older Cursor turn that happened to contain the same words.
-    if (sameStep(entry, host))
+    if (matchesStep(entry))
         return undefined;
     if (entry.unfinished) {
         // A stopped step: the host drops it when it holds nothing, so its history
         // still ends on the step before. Otherwise it keeps what it had read,
         // which can miss the last parts this provider emitted.
-        if (entry.previous && sameStep(entry.previous, host))
+        if (entry.previous && matchesStep(entry.previous))
             return undefined;
         // A tool call this provider did not emit makes the turn someone else's.
         if (host.toolCallIds.length === 0) {
