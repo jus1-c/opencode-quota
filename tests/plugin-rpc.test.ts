@@ -5,7 +5,7 @@ const CONFIG_PROVIDER_IDS = Object.keys(QUOTA_PROVIDER_CATALOG).map((id) =>
 );
 
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseJsonc } from "jsonc-parser";
@@ -143,6 +143,71 @@ describe("server quota RPC", () => {
     for (const cleanup of cleanups.splice(0)) await cleanup();
     vi.restoreAllMocks();
     await rm(TEST_RUNTIME_ROOT, { recursive: true, force: true, maxRetries: 3 });
+  });
+
+  it("uses location prices in Usage RPC, chat text and status, including explicit unpriced overrides", async () => {
+    vi.setSystemTime(new Date(2026, 9, 10, 12));
+    const project = await mkdtemp(join(tmpdir(), "opencode-quota-prices-rpc-"));
+    onTestFinished(() => rm(project, { recursive: true, force: true }));
+    // The Location is nested below the Git root; its prices must not use the root instead.
+    const directory = join(project, "nested");
+    await mkdir(join(project, ".git"));
+    await mkdir(directory);
+    const configPath = join(directory, "opencode.jsonc");
+    const setPrice = (cost: unknown) =>
+      writeFile(
+        configPath,
+        JSON.stringify({
+          providers: { "team-gateway": { models: { "demo/model": { cost } } } },
+        }),
+      );
+    await setPrice({ input: 2, output: 6, cache: { read: 0.5, write: 0 } });
+    const databasePath = join(project, "history.db");
+    vi.stubEnv("OPENCODE_DB", databasePath);
+    writeSessionDatabase(databasePath, {
+      sessions: [{ id: "ses_prices", created: Date.now() - 120_000 }],
+      messages: [
+        {
+          id: "msg_prices",
+          sessionID: "ses_prices",
+          created: Date.now() - 60_000,
+          completed: Date.now() - 59_000,
+          providerID: "team-gateway",
+          modelID: "demo/model",
+          cost: 999,
+          tokens: {
+            input: 1_000_000,
+            output: 100_000,
+            reasoning: 50_000,
+            cacheRead: 2_000_000,
+            cacheWrite: 100_000,
+          },
+        },
+      ],
+    });
+    useSettings({ providers: { pricing: { source: "bundled", autoRefreshDays: 7 } } });
+    // The same prices reach the report, Web/Desktop text commands and status diagnostics.
+    const { call, runCommand, ctx } = await setupServer({ directory });
+    const { report } = (await call("usage", { range: "today" })) as { report: UsageReport };
+    expect(report.totals.costUsd).toBeCloseTo(3.9, 9);
+    expect(report.totals.cacheSavingsUsd).toBeCloseTo(3, 9);
+    expect(report.totals.unpricedTokens).toBe(0);
+    expect(report.totals.costByType).toEqual({
+      input: 2,
+      cacheRead: 1,
+      cacheWrite: 0,
+      output: expect.closeTo(0.9, 9),
+    });
+    for (const row of [report.models[0], report.providers[0], report.days[0]])
+      expect(row?.costUsd).toBeCloseTo(3.9, 9);
+    await runCommand("quota_usage", "ses_prices");
+    expect(ctx.session.prompt.mock.calls.at(-1)?.[0].text).toContain("$3.90");
+    expect(((await call("status", {})) as { text: string }).text).toContain("unpriced_30d: 0");
+    // An empty price list is unpriced, not free or an automatic-match fallback.
+    await setPrice([]);
+    const { report: empty } = (await call("usage", { range: "today" })) as { report: UsageReport };
+    expect(empty.totals).toMatchObject({ costUsd: 0, unpricedTokens: 3_250_000 });
+    expect(((await call("status", {})) as { text: string }).text).toContain("unpriced_30d: 100");
   });
 
   it("registers the quota RPC with its ten methods during setup", async () => {
@@ -332,6 +397,58 @@ describe("server quota RPC", () => {
     );
   });
 
+  it("publishes atomic file replacements and deletion to each session without caching or rechecking built-ins", async () => {
+    const dir = join(folders.stateDir, "opencode-quota", "sources");
+    const path = join(dir, "junie.json");
+    await mkdir(dir, { recursive: true });
+    const publish = async (value: string) => {
+      await writeFile(
+        path + ".tmp",
+        JSON.stringify({
+          version: 1,
+          label: "Junie",
+          updatedAt: new Date().toISOString(),
+          accounts: [{ id: "main", rows: [{ id: "balance", label: "Balance", value }] }],
+        }),
+      );
+      await rename(path + ".tmp", path);
+    };
+    await publish("$10 left");
+    const fetch = vi.fn().mockResolvedValue(copilotAnswer(81));
+    mocks.getProviders.mockReturnValue([provider("copilot", fetch, ACCOUNT_NEUTRAL)]);
+    const { call, emit } = await setupServer();
+    for (const sessionID of ["first", "second"]) {
+      const result = await call("refresh", { reason: "manual", sessionID });
+      expect(JSON.stringify(result)).toContain("$10 left");
+    }
+    const count = fetch.mock.calls.length;
+    expect(await readFile(SNAPSHOT_FILE, "utf8")).not.toContain("ext-junie");
+    const expectChange = async (value?: string) => {
+      await vi.waitFor(
+        () => {
+          const events = emit.mock.calls.map(
+            ([, data]) => (data as { snapshot: QuotaSnapshot }).snapshot,
+          );
+          for (const id of ["first", "second"]) {
+            const latest = events.filter((event) => event.sessionID === id).at(-1);
+            expect(latest).toBeDefined();
+            expect(latest?.providers.find((p) => p.providerId === "ext-junie")?.rows[0]?.text).toBe(
+              value,
+            );
+          }
+        },
+        { timeout: 5000 },
+      );
+      expect(fetch).toHaveBeenCalledTimes(count);
+    };
+    emit.mockClear();
+    await publish("$12.50 left");
+    await expectChange("$12.50 left");
+    emit.mockClear();
+    await rm(path);
+    await expectChange();
+  });
+
   it("serves v6 rows from the store, saves them and emits changed", async () => {
     // A long interval: the snapshot call below answers from memory without a new fetch.
     useSettings({ providers: { checking: { minIntervalMs: 60_000 } } });
@@ -426,6 +543,30 @@ describe("server quota RPC", () => {
     });
     await vi.waitFor(() => expect(emit).toHaveBeenCalledWith("changed", { snapshot: sent }));
     await expect(call("snapshot", {})).resolves.toEqual({ snapshot: sent });
+  });
+
+  it.each(["startup", "save"])("expires the conversion flag ten minutes after %s", async (when) => {
+    await rm(SETTINGS_FILE);
+    await writeFile(
+      join(folders.configDir, "opencode.json"),
+      JSON.stringify({ experimental: { quotaToast: { percentDisplayMode: "used" } } }),
+    );
+    if (when === "save")
+      await writeFile(join(folders.configDir, "opencode-quota", "quota-toast.jsonc"), "{ broken");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    const { call } = await setupServer();
+    if (when === "save") {
+      clock.mockReturnValue(Date.now() + 20 * 60_000);
+      await call("saveSettings", { patch: { words: { percent: "used" } } });
+    }
+    const convertedAt = Date.now();
+    clock.mockReturnValue(convertedAt + 10 * 60_000 - 1);
+    await expect(call("snapshot", {})).resolves.toHaveProperty("snapshot.settingsConverted", true);
+    await call("saveSettings", { patch: { words: { reset: "compact" } } });
+    clock.mockReturnValue(convertedAt + 10 * 60_000);
+    await expect(call("snapshot", {})).resolves.not.toHaveProperty("snapshot.settingsConverted");
+    clock.mockReturnValue(convertedAt + 20 * 60_000);
+    await expect(call("snapshot", {})).resolves.not.toHaveProperty("snapshot.settingsConverted");
   });
 
   it("checks every provider again at once when settings.jsonc changes a check setting", async () => {
@@ -788,6 +929,55 @@ describe("server quota RPC", () => {
     },
   );
 
+  it("does not declare google-agy-acp in global config when enabled only outside OpenCode", async () => {
+    useSettings({ providers: { off: [] } });
+    mocks.getProviders.mockReturnValue([
+      provider("copilot", vi.fn().mockResolvedValue(copilotAnswer(81))),
+      provider("google-agy-acp", vi.fn().mockResolvedValue(answer())),
+    ]);
+    const { runCommand } = await setupServer({
+      openCodeProviders: ["copilot"],
+    });
+
+    await runCommand("quota_status");
+
+    expect(mocks.reconcileDetectedProvidersInGlobalConfig).toHaveBeenCalledWith({
+      directory: process.env.HOME,
+      detectedProviderIds: ["copilot"],
+    });
+  });
+
+  it("exports a watched source before the first quota request without fetching built-ins", async () => {
+    const exportPath = join(TEST_RUNTIME_ROOT, "quota-export.json");
+    useSettings({ system: { exportFile: true, exportPath } });
+    const fetch = vi.fn().mockResolvedValue(copilotAnswer(81));
+    mocks.getProviders.mockReturnValue([provider("copilot", fetch, ACCOUNT_NEUTRAL)]);
+    const dir = join(folders.stateDir, "opencode-quota", "sources");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "junie.json"),
+      JSON.stringify({
+        version: 1,
+        label: "Junie",
+        updatedAt: new Date().toISOString(),
+        accounts: [
+          { id: "main", rows: [{ id: "balance", label: "Balance", value: "$12.50 left" }] },
+        ],
+      }),
+    );
+    await setupServer();
+    await vi.waitFor(
+      async () => {
+        expect(JSON.parse(await readFile(exportPath, "utf8")).providers).toMatchObject({
+          copilot: { status: "unavailable" },
+          "ext-junie": { entries: [{ value: "$12.50 left" }] },
+        });
+      },
+      { timeout: 5000 },
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("writes the export file from each new snapshot only when the export is enabled", async () => {
     const exportPath = `${TEST_RUNTIME_ROOT}/quota-export.json`;
     useSettings({ system: { exportFile: false, exportPath: exportPath } });
@@ -835,6 +1025,89 @@ describe("server quota RPC", () => {
       message:
         "Downloaded new prices. Usage keeps the built-in prices: the pricing source setting is bundled.",
     });
+  });
+
+  it("downloads prices for available OpenCode providers when enabled", async () => {
+    useSettings({ providers: { pricing: { refreshConnectedProviders: true } } });
+    const models = { "mistral-large": { cost: { input: 2, output: 6 } } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ mistral: { models } }))),
+    );
+    onTestFinished(() => rm(`${TEST_RUNTIME_ROOT}/cache`, { recursive: true, force: true }));
+    const { ctx, call } = await setupServer({ openCodeProviders: ["mistral"] });
+    const list = vi.fn(async () => ({
+      data: [{ providerID: "mistral", id: "mistral-large" }],
+    }));
+    Object.assign(ctx, { model: { list } });
+
+    await expect(call("downloadPrices", {})).resolves.toMatchObject({ ok: true });
+
+    const { lookupCost } = await import("../src/lib/modelsdev-pricing.js");
+    expect(list).toHaveBeenCalledOnce();
+    expect(lookupCost("mistral", "mistral-large")).toEqual({ input: 2, output: 6 });
+  });
+
+  it("prefers configured prices over discovered prices and keeps private details local", async () => {
+    useSettings({ providers: { pricing: { refreshConnectedProviders: true } } });
+    const configured = join(folders.configDir, "opencode.json");
+    const setPrice = (cost: unknown) =>
+      writeFile(
+        configured,
+        JSON.stringify({
+          providers: {
+            mistral: {
+              models: { "mistral-large": { cost } },
+              options: { apiKey: "private-key", baseURL: "https://private.invalid" },
+            },
+          },
+        }),
+      );
+    const databasePath = join(folders.root, "history.db");
+    vi.stubEnv("OPENCODE_DB", databasePath);
+    const created = Date.now() - 60_000;
+    writeSessionDatabase(databasePath, {
+      sessions: [{ id: "ses_demo", created }],
+      messages: [
+        {
+          id: "msg_demo",
+          sessionID: "ses_demo",
+          created,
+          completed: created + 1000,
+          providerID: "mistral",
+          modelID: "mistral-large",
+          tokens: { input: 1_000_000 },
+        },
+      ],
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({
+        mistral: { models: { "mistral-large": { cost: { input: 2, output: 6 } } } },
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const { ctx, call } = await setupServer({ openCodeProviders: ["mistral", "private-provider"] });
+    Object.assign(ctx, {
+      model: {
+        list: async () => ({ data: [{ providerID: "private-provider", id: "private-model" }] }),
+      },
+    });
+    const usage = async () =>
+      ((await call("usage", { range: "all" })) as { report: UsageReport }).report.totals;
+    await setPrice({ input: 3, output: 0 });
+    expect(await usage()).toMatchObject({ costUsd: 3, unpricedTokens: 0 });
+    await setPrice({ input: 0, output: 0 });
+    expect(await usage()).toMatchObject({ costUsd: 0, unpricedTokens: 0 });
+    await setPrice([]);
+    expect(await usage()).toMatchObject({ costUsd: 0, unpricedTokens: 1_000_000 });
+    await setPrice(undefined);
+    expect(await usage()).toMatchObject({ costUsd: 2, unpricedTokens: 0 });
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(url).toBe("https://models.dev/api.json");
+    expect(init?.body).toBeUndefined();
+    expect(init?.redirect).toBe("error");
+    expect([...new Headers(init?.headers)]).toEqual([]);
   });
 
   it("posts the /quota quick look of Web and Desktop into the chat", async () => {

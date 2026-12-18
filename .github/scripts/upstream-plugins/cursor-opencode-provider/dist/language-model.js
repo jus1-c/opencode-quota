@@ -1,4 +1,5 @@
-import { acknowledgeHostHistoryRewrite, awaitHostHistoryRewrite } from "./host-history-rewrite.js";
+import { acknowledgeHostHistoryRewrite, awaitHostHistoryRewrite, pendingHostHistoryRewrite } from "./host-history-rewrite.js";
+import { processShared } from "./process-shared.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -6,17 +7,19 @@ import { APICallError } from "@ai-sdk/provider";
 import protobuf from "protobufjs";
 import { newRetryBudget, turnRetryBudget, forgetRetryBudget, reserveRetry, resetRetryBudgetsForTests } from "./retry-budget.js";
 import { isOfflineFailure, startOfflineWait, waitOffline } from "./offline.js";
+import { ThinkingBlocks } from "./narration.js";
 import { PARALLEL_STEP_IDLE_MS, createParallelStep, isParallelStepProgressFrame, noteListedCallCount, noteParallelStepProgress, noteToolRequestsListedSeen, parallelStepCountMet, recordParallelStepEmission, resetToolRequestsListedSeenForTests, resolveParallelStepCall, shouldGuardCloseParallelStep, shouldHoldParallelStep, } from "./parallel-step.js";
 import { HELD_CALL_CANCELLED_REASON, announceCall, createStepOrder, dropHeldExec, finishCall as finishOrderedCall, holdExec, isFileChangeCall, isFileChangeDisplay, isFileChangeExec, noteExecResult, noteOrderedCallCount, orderExec, runExec, startOrderedStep, takeCancelledExecs, takeReleasableExecs, } from "./step-order.js";
 import { bidiRunStream, compressRunRequestAhead, CursorRunInterruptedError, frameArrival, lastFrameArrival, normalizeAgentRunOrigin, } from "./transport/connect.js";
 import { isStreamWriteBlocked, StreamWriteDrainError, waitForStreamWrites, writeStreamMessage as writeWithBackpressure, } from "./stream-write.js";
-import { carriesSteer, clearUnansweredEarlySteers, findEarlySteer, forgetEarlySteerRecords, forgetUndeliveredEarlySteer, handOverEarlySteers, isEarlySteerTracked, needsHostHistory, listenForHostSteers, markEarlySteerDelivered, markEarlySteersCheckpointed, matchEarlySteers, recordEarlySteer, resetHostSteersForTests, settleEarlySteers, serializeEarlySteers, } from "./host-steer.js";
+import { carriesSteer, clearUnansweredEarlySteers, earlySteerRecords, findEarlySteer, forgetEarlySteerRecords, forgetUndeliveredEarlySteer, handOverEarlySteers, isEarlySteerTracked, needsHostHistory, listenForHostSteers, markEarlySteerDelivered, markEarlySteersCheckpointed, matchEarlySteers, recordEarlySteer, resetHostSteersForTests, settleEarlySteers, serializeEarlySteers, } from "./host-steer.js";
 import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVerbose } from "./debug.js";
 import { toolResultFailure } from "./opencode2/tool-results.js";
 import { isExchangeableApiKey } from "./auth.js";
 import { resolveBearerToken } from "./auth-renewal.js";
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js";
 import { onHostInterrupt } from "./host-interrupt.js";
+import { onRunHandoff, requestRunHandoff } from "./run-handoff.js";
 import { decodeFramePayload } from "./protocol/framing.js";
 import { debugWalkTurnEnded, decodeMessage, encodeMessage } from "./protocol/messages.js";
 import { parseExecServerMessage, missingRequiredToolArguments, misplacedShellCommand, buildToolCallPart, buildExecClientMessages, attachHookAdditionalContexts, extractOpenCodeReadInstruction, execResultImages, buildReadRejectionMessages, buildUnsupportedExecDeny, classifyMissingReadTarget, isUriReadTarget, resolveReadTargetPath, parseExecIdFromToolCallId, detectExecVariantField, buildRequestContextResult, buildMcpStateResult, buildListMcpResourcesFallback, buildReadMcpResourceFallback, buildCustomWebToolAliases, extractHostSubagentCatalog, toolsToDescriptors, resolveToolServerIdentity, resolveCustomWebToolAlias, remapNativeSubagentForCatalog, preferCorrelatedTaskDescription, appendTaskAttachments, buildTaskAttachmentReadMessages, remapCorrelatedEditWriteForCatalog, remapEditToolsForCatalog, hostToolForCursorEdit, cursorEditReadAnswer, editReadIdentity, cursorEditReadReachesHost, buildCompleteEditReadMessages, rejectPartialReadMutation, binaryWritePayload, CUSTOM_WEBFETCH_TOOL, CUSTOM_WEBSEARCH_TOOL, CUSTOM_LIST_MCP_RESOURCES_TOOL, CUSTOM_READ_MCP_RESOURCE_TOOL, hostToolDialectFromTools, mapCursorArgsToOpencode, opencodePathArg, } from "./protocol/tools.js";
@@ -31,54 +34,55 @@ import { advertisedToolNamesFromDescriptors, displayNativeDiscoveryError, displa
 import { handleKvServerMessage } from "./protocol/kv.js";
 import { buildAskQuestionInteractionReply, buildAsyncAskQuestionCompletion, buildCreatePlanInteractionReply, buildSwitchModeInteractionReply, handleInteractionQuery, } from "./protocol/interactions.js";
 import { ASK_QUESTION_RESULT_FIELD, askQuestionResultFromToolOutput, askQuestionToolInput, } from "./protocol/ask-question.js";
-import { SWITCH_MODE_RESULT_FIELD, followHostPlanAgent, getActiveCursorMode, isBridgedCursorPlanModeActive, isCursorPlanModeActive, SESSION_EDITS_DENIED_SWITCH_REASON, SESSION_EDITS_DENIED_REMINDER, setActiveCursorMode, switchModeRejectedResult, switchModeResultFromToolOutput, switchModeToolInput, takeActiveCursorModeReminder, takeHostPlanAgentNote, } from "./protocol/switch-mode.js";
+import { SWITCH_MODE_RESULT_FIELD, followHostPlanAgent, getActiveCursorMode, isBridgedCursorPlanModeActive, isCursorPlanModeActive, SESSION_EDITS_DENIED_SWITCH_REASON, SESSION_EDITS_DENIED_REMINDER, isSessionEditsReminder, setActiveCursorMode, switchModeRejectedResult, switchModeResultFromToolOutput, switchModeToolInput, takeActiveCursorModeReminder, takeHostPlanAgentNote, } from "./protocol/switch-mode.js";
 import { cursorAgentModeWireValue, cursorModeRole, hostAgentForCursorMode, isHostPlanAgent, } from "./protocol/cursor-mode.js";
 import { CREATE_PLAN_NOT_APPROVED_REASON, CREATE_PLAN_RESULT_FIELD, CURSOR_PLAN_STAGE_TOOL, createPlanApprovalOutcome, createPlanApprovalQuestion, createPlanApprovalQuestionInput, createPlanRefineReason, createPlanSessionEditsDeniedReason, createPlanStageInput, } from "./protocol/create-plan.js";
 import { clearPlanOperation, clearPlanOperations, incompletePlanOperations, recordPlanOperation, updatePlanOperationConsumed, } from "./protocol/plan-operations.js";
 import { notPermittedThisTurnReason, resetSessionEditsGuidanceForTests, sessionEditsGuidance, recordSessionEditsGuidance, SESSION_PERMISSIONS_UNAVAILABLE_REASON, } from "./protocol/session-edits.js";
 import { hostPlanFileFor } from "./host-plan-file.js";
-import { flushHostAgentModeSwitch, hostAgentModeSwitchKind, isHostAgentHandoffPending, isHostPlanEntryPending, queueHostAgentModeSwitch, } from "./host-agent-mode.js";
+import { flushHostAgentModeSwitch, handOverHostAgentModeSwitch, hostAgentModeSwitchKind, isHostAgentHandoffPending, isHostPlanEntryPending, queueHostAgentModeSwitch, } from "./host-agent-mode.js";
 import { CURSOR_IMAGE_SAVE_TOOL, imageMimeForPath, remapCursorImageWritePath, } from "./protocol/generate-image.js";
 import { distinctInputImagePath, stageCursorImage } from "./image-staging.js";
 import { IMAGE_PERMISSION_DENIED_PREFIX } from "./image-save.js";
-import { checkpointTokenDetails, getCheckpoint, setCheckpoint } from "./protocol/checkpoint.js";
+import { checkpointTokenDetails, clearCheckpoint, getCheckpoint, setCheckpoint } from "./protocol/checkpoint.js";
 import { EarlyToolRows, cursorEditAnnouncement, cursorEditFailure, cursorEditFailureToolCallId, cursorEditOutcome, earlyRowResult, earlyRowToolCallId, parseEarlyRowToolCallId, shouldOpenEarlyRow, } from "./early-tool-rows.js";
-import { carryLostRequest, dropLostRequest, hasLostRequest, noteCheckpoint, rememberLostRequest, } from "./lost-request.js";
+import { carryLostRequest, checkpointKey, dropLostRequest, hasLostRequest, noteCheckpoint, peekLostRequest, rememberLostRequest, } from "./lost-request.js";
 import { currentCursorTokenBreakdown, cursorContextUsageMetadata, decodeConversationTokenDetails, } from "./protocol/token-details.js";
-import { conversationBlobCount, inspectConversationBlobGraph, } from "./protocol/blob-store.js";
-import { bindConversationId, isActiveConversationBinding, peekConversationId, resolveConversationGroupId, } from "./protocol/conversation-bind.js";
-import { beginEmittedStep, detectForeignHistory, finishEmittedStep, recordEmittedPart, resumeEmittedStep, trackTurnProvenance, } from "./protocol/turn-provenance.js";
-import { clearPersistedConversationState, hydrateConversationState, onCopyStateReplaced, hydrateTurnProvenance, persistConversationState, } from "./protocol/conversation-state.js";
+import { clearConversationBlobs, conversationBlobCount, inspectConversationBlobGraph, } from "./protocol/blob-store.js";
+import { compactionFailureMessages, CursorSummarizeError, CursorUnusableSummaryError, markCompactionFailure, pumpSummarizeRun, } from "./compaction-run.js";
+import { CURSOR_EFFECTIVE_CONTEXT, MEASURED_CONTEXT_SHARE } from "./effective-context-data.js";
+import { bindConversationId, isActiveConversationBinding, peekConversationId, resolveConversationGroupId, restoreConversationBinding, } from "./protocol/conversation-bind.js";
+import { beginEmittedStep, detectForeignHistory, endTurnResults, finishEmittedStep, noteUnsavedResults, recordEmittedPart, recordSettledToolNotice, resumeEmittedStep, getTurnProvenance, trackTurnProvenance, } from "./protocol/turn-provenance.js";
+import { clearPersistedConversationState, hydrateConversationState, onCopyStateReplaced, hydrateTurnProvenance, persistConversationState, persistSettledToolReplay, } from "./protocol/conversation-state.js";
 import { confirmHistoryImagesAtTurnEnd, forgetHeldHistoryImages, heldHistoryImageHashes, noteHistoryImageCheckpoint, noteHistoryImagesSent, resetHeldHistoryImagesForTests, carryHistoryImages, historyImagesHeldAt, runHasHistoryImage, runHistoryImages, } from "./protocol/sent-history-images.js";
-import { initializeConversationPersistence } from "./protocol/conversation-persistence.js";
+import { getPersistedConversation, initializeConversationPersistence } from "./protocol/conversation-persistence.js";
 import { resolveContinuationPolicy, readSessionFrame, sessionManager, stoppedWith, } from "./session.js";
-import { CursorAuthError, CursorLocalCancellationError, CursorProtocolError, CursorProviderError, CursorServerError, CursorTransportError, hostFacingError, hostRetryError, isRejectedCredentialError, isTransientGrpcStatus, noProgressResumeError, retrySuppressedError, toCursorProviderError, } from "./errors.js";
-import { readCache, cacheFilePath, resolveVariantParameters, resolveVariantMaxMode, extractCursorVariantParameters, resolveCursorWireModelId, parseCursorContextLimit } from "./models.js";
-import { getFrozenRequestContext, getOrBuildRequestContext, resetFrozenRequestContextsForTests } from "./context/frozen.js";
+import { CursorAuthError, CursorContentRefusalError, CursorLocalCancellationError, CursorProtocolError, CursorProviderError, CursorServerError, CursorTransportError, hostFacingError, hostRetryError, isRejectedCredentialError, isTransientGrpcStatus, noProgressResumeError, retrySuppressedError, toCursorProviderError, } from "./errors.js";
+import { readCache, cacheFilePath, resolveVariantParameters, resolveVariantMaxMode, extractCursorVariantParameters, resolveCursorWireModelId } from "./models.js";
+import { clearFrozenRequestContext, getFrozenRequestContext, getLatestRequestContext, getOrBuildRequestContext, resetFrozenRequestContextsForTests, setFrozenRequestContext, transferFrozenRequestContext, } from "./context/frozen.js";
 import { systemInstructionsRuleText } from "./context/build.js";
 import { loadMergedConfig } from "./context/rules.js";
 import { buildDynamicCatalogRoutingInstruction, } from "./context/dynamic-catalog.js";
-import { admitContextEpoch, appendMidConversationMessage, resetContextEpochsForTests, } from "./context/epoch.js";
+import { admitContextEpoch, appendMidConversationMessage, reopenContextAdmissionAfterSummary, resetContextEpochsForTests, } from "./context/epoch.js";
 import { workspaceRootFromRequestContext } from "./context/env.js";
 import { ensureOpencodeProjectDir, opencodeGlobalCacheDir, setHostCacheDirOverride, } from "./context/paths.js";
 import { resolveAgentUrl } from "./agent-url.js";
-import { CURSOR_API_HOST, CURSOR_COMPACTION_OPTION, CURSOR_HISTORY_REWRITE_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION, } from "./shared.js";
+import { CURSOR_API_HOST, CURSOR_COMPACTION_FAILURE_OPTION, CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_LATEST_ANSWER_OPTION, CURSOR_COMPACTION_TOOL_RESULTS_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_HISTORY_REWRITE_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION, } from "./shared.js";
 import { isCompactionSession } from "./compaction-marker.js";
 import { resolveSessionWorkspaceRoot } from "./session-directory.js";
 import { extractCursorPromptImages, extractCursorToolResultImages, imageContentHash, MAX_CURSOR_IMAGE_INPUT_BYTES, } from "./image-input.js";
-import { getDocumentedCursorModelContext } from "./model-metadata.js";
 import { CURSOR_TIMEOUT_BACKGROUND, consumeCursorShellResult, registerCursorShellCall, resolveCursorShellPath, shellPolicyFromMetadata, withoutHostShellExitNotice, } from "./shell-timeout.js";
-import { decodePersistedHostNotes, encodePersistedHostNotes, hostNoteHookContexts, hostNoteText, wrapHostNotesForCursor, } from "./protocol/host-notes.js";
+import { acknowledgeClassicShellNotes, beginShellCompletionCompaction, deferShellNotice, deliverIdleShellCompletions, dropQueuedShellCompletions, encodeShellCompletions, endShellCompletionCompaction, filterHostBackgroundResultNotes, isQuietClassicNote, reportImportedShellNotices, markShellCompletionSeen, quietShellNotice, rememberAwaitShell, releaseAwaitShellCall, resetShellCompletionsForTests, setShellCompletionReadyHandler, shellIdFromTerminalPath, shellIdFromWaitArgs, takeReadyShellCompletionNotes, } from "./shell-completion.js";
+import { decodePersistedHostNotes, encodePersistedHostNotes, hostNoteHookContexts, hostNoteText, isBackgroundCompletionNote, isBackgroundResultHostNote, isShellCompletionNote, wrapHostNotesForCursor, } from "./protocol/host-notes.js";
 import { analyzeReplayFrame, announcedCallsClaimed, AttemptReplaySafety, describeFrameLayout, historyCoverage, markRunInjectionDelivered, takeAppendedInjection, trackRunInjection, } from "./replay-safety.js";
 import { readAllFieldsStrict } from "./protocol/struct.js";
 import { cursorUsageCountersFromTurnEnded, emptyLanguageModelV3Usage, formatCursorCacheDiagnostics, formatCursorCategoryCharacters, formatCursorTokenCategories, formatFinishTrace, formatTurnUsageValidation, missingRulesWarning, occupancyValidationCounters, turnEndedCounter, } from "./usage.js";
 import { billingLedger, cursorRunCost, hostStepPrices, maxOutputWithinUsd, nanoAiuForUsd, shapeStepUsage, turnEndedCostUsd, } from "./billing.js";
 /** Unknown frame layouts already traced in this process; each is logged once. */
 const unknownFrameLayouts = new Set();
-let _availableModels;
-// mtime of the cache file the last time we loaded it. Compared on each call
-// so discoverModels' background refresh is picked up without a process restart.
-let _availableModelsMtimeMs = -1;
+// A timestamp belongs to one file generation, not every host cache root.
+// Atomic discovery refreshes can retain the same mtime but replace the inode.
+let availableModelsCache;
 // OpenCode omits tools from compaction calls. Keep the last real catalog per
 // session so the new Cursor conversation is still born with tool definitions;
 // execution remains disabled for the summary turn itself.
@@ -87,27 +91,58 @@ const toolCatalogBySession = new Map();
 let nextHostNoteOrder = 0;
 const undeliveredHostNotesBySession = new Map();
 /**
- * Host notes injected into a Run and not yet in a checkpoint it stored, per
- * OpenCode session and injection id. `delivered` marks an entry; the Run's next
- * stored checkpoint clears it, since Cursor stores the checkpoint holding the
- * note after the ack. Anything else returns the notes to
+ * Host notes a Run's request carried or that were injected into it, not yet in
+ * a checkpoint it stored, per OpenCode session and injection id. `delivered`
+ * marks an entry; the Run's next changed checkpoint moves it to
+ * `checkpointHostNotesBySession`, since Cursor stores the checkpoint holding an
+ * injected note after the ack. Anything else returns the notes to
  * `undeliveredHostNotesBySession`, as Cursor SDK `Run.steer` reverts to a
  * follow-up. The owning Run is kept so notes are released only once it can no
  * longer deliver them.
  */
 const hostNoteInjectionsBySession = new Map();
 /**
- * Notes an interrupted Run delivered with its own request, restored from its
- * in-progress save. Its checkpoint holds them; a next Run that starts without
- * that checkpoint (a host history rewrite, a late tool result rebuilt from
- * host history) delivers them again.
+ * Notes the session's checkpoint holds: those its turns delivered and those a
+ * compaction's history import seeded. Runs on that checkpoint do not send them
+ * again; one without it (a host history rewrite, a late tool result rebuilt
+ * from host history, a summary in its place) does.
  */
-const interruptedRunHostNotesBySession = new Map();
+const checkpointHostNotesBySession = new Map();
+/** The newest notes kept per checkpoint: a long session must not refill its next context with old ones. */
+export const MAX_CHECKPOINT_HOST_NOTE_CHARS = 64 * 1024;
 // A compaction Run uses its own summary-agent system prompt. Its opaque Cursor
 // checkpoint must never become the base for the resumed normal agent: doing so
 // suppresses OpenCode's compacted prompt/system seed and makes Cursor narrate
 // tool use instead of emitting exec requests. Rebase once on the next turn.
 const postCompactionRebaseBySession = new Set();
+/**
+ * The summary each session's last compaction returned to the host, with the
+ * Cursor checkpoint that holds it: sessionKey → { checkpointKey, summary }.
+ * OpenCode 2 opens its next request with that summary as a user message
+ * (upstream 2.5.1 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
+ * every turn that starts on that checkpoint leaves the message out, also when
+ * an earlier one failed before Cursor saved a newer checkpoint. Plain data
+ * shared by every copy of this module, since OpenCode 2 can load one per
+ * Location. Held in memory only: after a restart the next turn sends the
+ * host's copy, which is redundant, not wrong.
+ */
+const answeredSummaryBySession = processShared("answered-compaction-summary.v2", () => new Map());
+/** The summary `checkpoint` holds, when this session's last compaction saved it there. */
+function checkpointedSummary(sessionKey, checkpoint) {
+    const answered = answeredSummaryBySession.get(sessionKey);
+    return answered?.summary.trim() && answered.checkpointKey === checkpointKey(checkpoint) ? answered.summary : undefined;
+}
+/** Set `key` as the newest entry and drop the oldest past MAX_TURN_STATE_SESSIONS. */
+function rememberBounded(map, key, value) {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > MAX_TURN_STATE_SESSIONS) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined)
+            break;
+        map.delete(oldest);
+    }
+}
 const promptIdentityBySession = new Map();
 export const MAX_TURN_STATE_SESSIONS = 256;
 const DEFAULT_RETRY_POLICY = {
@@ -227,8 +262,8 @@ function retryDelayMs(error, attempt, policy) {
 function waitsForNetwork(failure, policy) {
     return policy.maxAttempts === undefined && failure.transient && isOfflineFailure(failure);
 }
-/** An outage has no open Run for the native host's Stop listener to cancel. */
-async function waitForNetwork(outage, failure, owner) {
+/** During backoff there is no open Run for the native host's Stop listener to cancel. */
+async function waitWithRetryCancellation(owner, wait) {
     const stop = new AbortController();
     const cancel = () => stop.abort();
     owner.signal?.addEventListener("abort", cancel, { once: true });
@@ -242,7 +277,7 @@ async function waitForNetwork(outage, failure, owner) {
     try {
         if (stop.signal.aborted)
             throw new CursorLocalCancellationError("Cursor retry cancelled");
-        await waitOffline(outage, failure, stop.signal);
+        await wait(stop.signal);
         if (stop.signal.aborted)
             throw new CursorLocalCancellationError("Cursor retry cancelled");
     }
@@ -251,22 +286,23 @@ async function waitForNetwork(outage, failure, owner) {
         unsubscribe();
     }
 }
-function sleepForRetry(delayMs, signal) {
-    if (signal?.aborted)
-        return Promise.reject(new CursorLocalCancellationError("Cursor retry cancelled"));
-    return new Promise((resolve, reject) => {
+function waitForNetwork(outage, failure, owner) {
+    return waitWithRetryCancellation(owner, (signal) => waitOffline(outage, failure, signal));
+}
+function sleepForRetry(delayMs, owner) {
+    return waitWithRetryCancellation(owner, (signal) => new Promise((resolve, reject) => {
         const timer = setTimeout(finish, delayMs);
         const onAbort = () => finish(new CursorLocalCancellationError("Cursor retry cancelled"));
         function finish(error) {
             clearTimeout(timer);
-            signal?.removeEventListener("abort", onAbort);
+            signal.removeEventListener("abort", onAbort);
             if (error)
                 reject(error);
             else
                 resolve();
         }
-        signal?.addEventListener("abort", onAbort, { once: true });
-    });
+        signal.addEventListener("abort", onAbort, { once: true });
+    }));
 }
 function retryDelayFromValue(value) {
     if (typeof value === "string") {
@@ -394,7 +430,7 @@ function decodeCursorErrorDetails(encoded) {
 const CURSOR_FINAL_ERRORS = new Set([
     21, 35,
     2, 18, 11, 12, 3, 38, 46, 47,
-    9, 7, 23, 10, 8, 50, 51, 22,
+    9, 7, 23, 67, 10, 8, 50, 51, 22,
     44, 45,
     1, 42, 30,
 ]);
@@ -450,6 +486,11 @@ export function connectFrameError(payload) {
         // Cursor CLI shows `${title} ${detail}` and follows its own retry verdict.
         const explanation = [cursorDetails?.title, cursorDetails?.detail].filter(Boolean).join(" ");
         const retryable = cursorCliRetryable(code, cursorDetails);
+        const refusal = code === "unauthenticated"
+            ? CursorContentRefusalError.from(code, [cursorDetails?.detail, envelope.error?.message])
+            : undefined;
+        if (refusal)
+            return refusal;
         // Cursor's final details take precedence over the Connect login code.
         // Only a bare credential rejection is eligible for one forced renewal.
         if (code === "unauthenticated" && retryable !== false) {
@@ -460,6 +501,7 @@ export function connectFrameError(payload) {
             retryable,
             replaySafe: true,
             code,
+            cursorError: cursorDetails?.error || undefined,
             retryAfterMs: retryAfterMs === undefined
                 ? undefined
                 : Math.min(MAX_RETRY_DELAY_MS, retryAfterMs),
@@ -470,14 +512,7 @@ export function connectFrameError(payload) {
     }
 }
 function rememberToolCatalog(sessionKey, tools) {
-    toolCatalogBySession.delete(sessionKey);
-    toolCatalogBySession.set(sessionKey, structuredClone(tools));
-    while (toolCatalogBySession.size > MAX_TURN_STATE_SESSIONS) {
-        const oldest = toolCatalogBySession.keys().next().value;
-        if (!oldest)
-            break;
-        toolCatalogBySession.delete(oldest);
-    }
+    rememberBounded(toolCatalogBySession, sessionKey, structuredClone(tools));
 }
 /** Restore the epoch catalog for the next nonempty host turn. */
 export function restoreTurnToolCatalog(sessionKey, tools) {
@@ -652,7 +687,26 @@ function acceptResumeCheckpoint(session, bytes, frame) {
         : undefined;
     session.checkpointRevoked = false;
     session.checkpointRevokedByHostResult = false;
+    if (session.checkpointMissingToolResults)
+        markCheckpointMissingToolResults(session, false);
     session.resumeCheckpointAfterFrame = undefined;
+}
+/**
+ * A tool result reached Cursor, or a later checkpoint holds it. Recorded with the
+ * conversation as it happens: however the Run ends, a restart included, the next
+ * turn or compaction knows that the checkpoint lacks the result.
+ */
+function markCheckpointMissingToolResults(session, missing) {
+    const { openCodeSessionId, conversationId } = session;
+    session.checkpointMissingToolResults = missing;
+    if (openCodeSessionId && isActiveConversationBinding(openCodeSessionId, conversationId)) {
+        noteUnsavedResults(openCodeSessionId, conversationId, missing);
+    }
+}
+/** The session's last turn was cut before a checkpoint held the tool results Cursor received in it. */
+function hasUnsavedResults(sessionKey) {
+    const step = getTurnProvenance(sessionKey);
+    return !!step?.unsavedResults && step.conversationId === peekConversationId(sessionKey);
 }
 /** Both the normal pump and terminal drain consume result acknowledgements. */
 function acknowledgeHostResults(session, lifecycle, frame) {
@@ -690,7 +744,7 @@ export function createCursorLanguageModel(modelId, providerId, options) {
     // Both public entrypoints must project those failures just like pump errors.
     const doStream = async (callOptions) => {
         const retryPolicy = resolveRetryPolicy(options.retry);
-        const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions), retryTurnKey(callOptions.prompt), retryTurnKey(callOptions.prompt, true));
+        const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions), retryTurnKey(callOptions.prompt));
         const requestedAt = Date.now();
         let outage;
         for (;;) {
@@ -736,7 +790,6 @@ export function createCursorLanguageModel(modelId, providerId, options) {
                     if (!failure.transient)
                         throw failure;
                     reserveRetry(retryBudget, failure, retryPolicy.maxAttempts);
-                    retryBudget.hostRetryPending = true;
                     throw hostRetryError(failure, true);
                 }
                 catch (terminal) {
@@ -765,6 +818,17 @@ export function createCursorLanguageModel(modelId, providerId, options) {
         },
     };
 }
+/**
+ * The region-specific Run stream origin, resolved once per process (memoized
+ * in agent-url.ts). Explicit agent host overrides skip GetServerConfig but
+ * still go through the Cursor agent-host allowlist.
+ */
+async function resolveRunAgentBaseUrl(token, options) {
+    return resolveExplicitAgentBaseURL(options) ?? await resolveAgentUrl(token, {
+        apiBaseURL: resolveApiBaseURL(options),
+        telemetryEnabled: resolveTelemetryEnabled(options),
+    });
+}
 /** Bearer token for a new Run from whichever single credential source `options` carries. */
 function resolveRunBearerToken(options, forceRefresh = false) {
     return resolveBearerToken({
@@ -775,8 +839,751 @@ function resolveRunBearerToken(options, forceRefresh = false) {
         forceRefresh,
     });
 }
+function callCredential(options) {
+    let renewable = Boolean(options.getAccessToken)
+        || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey));
+    let forceRefresh = false;
+    return {
+        async token() {
+            const token = await resolveRunBearerToken(options, forceRefresh);
+            forceRefresh = false;
+            return token;
+        },
+        renewRejected() {
+            if (!renewable)
+                return false;
+            renewable = false;
+            forceRefresh = true;
+            return true;
+        },
+    };
+}
+// ── Native compaction (Cursor CLI `/summarize`) ──
+//
+// Cursor summarizes the session's own conversation with `summarize_action`
+// (issue 203; private live run 2026-11-28):
+// - idle conversation that holds the host history → summarize it in place;
+// - a Run held mid-turn (Cursor waits on tool results) → finish that turn
+//   with the results the host has, as a fresh turn would, then summarize in
+//   place. Cursor CLI never compacts a busy conversation from the client, and
+//   neither host continues the held Run after compacting: OpenCode 1.x adds a
+//   synthetic user message, OpenCode 2 a `<conversation-checkpoint>` one;
+// - Cursor does not hold the host history (no checkpoint, uncheckpointed
+//   request, another model answered, a host rewrite) → import the history as
+//   earlier user turns into a fresh conversation, then summarize that.
+/** The user text of a history-import turn; its reply is discarded. */
+export const HISTORY_IMPORT_ACK = "The earlier turns above are this session's conversation so far, imported from OpenCode. Reply only: OK";
+/**
+ * The cancel result for an exec still pending when a compaction ends its turn
+ * without a result for it. The host may have run the tool, so it is no claim
+ * either way.
+ */
+export const COMPACTION_PENDING_CANCEL_REASON = "OpenCode compacted the conversation before this tool result reached you; the tool may have run. " +
+    "Re-check the state it changes before relying on it.";
+/**
+ * The user text of the first Run after a compaction when the host's request
+ * carries only its copy of the summary (OpenCode 2 mid-turn): the turn goes on.
+ */
+export const COMPACTION_CONTINUE_TEXT = "Continue the task from the conversation summary. Do not repeat completed work.";
+async function resolveCompactionTarget(modelId, options, callOptions, credential) {
+    const agentBaseUrl = await resolveRunAgentBaseUrl(await credential.token(), options);
+    const providerOptions = callOptions.providerOptions?.cursor;
+    const picked = extractCursorVariantParameters(providerOptions);
+    const cursorModelId = resolveCursorWireModelId(providerOptions, modelId);
+    const hintMaxMode = !!(providerOptions?.maxMode ?? false);
+    const modelInfo = (await loadAvailableModels(opencodeGlobalCacheDir()))?.find((m) => m.id === cursorModelId);
+    const parameterValues = resolveVariantParameters(modelInfo, {
+        reasoningEffort: typeof providerOptions?.reasoningEffort === "string" ? providerOptions.reasoningEffort : undefined,
+        maxMode: hintMaxMode,
+        picked,
+    });
+    const maxMode = resolveVariantMaxMode(parameterValues, { picked, maxMode: hintMaxMode, model: modelInfo });
+    return { agentBaseUrl, cursorModelId, parameterValues, maxMode };
+}
+/**
+ * Inbound silence limit for a summarize Run. Production leaves this unset so
+ * the Run uses the transport's read-idle default. Tests set a short limit for
+ * a stream that never sends a frame.
+ */
+let summarizeReadIdleMsForTests;
+/** Summarize Runs per compaction: the first, and one more after an unusable summary. */
+const MAX_SUMMARY_ATTEMPTS = 2;
+export function setSummarizeReadIdleMsForTests(ms) {
+    summarizeReadIdleMsForTests = ms;
+}
+/**
+ * One `summarize_action` Run on a conversation the provider holds. A completed
+ * summary's checkpoint becomes the conversation's own, and the snapshot is saved.
+ */
+async function runSummarizeAction(input) {
+    const { target, sessionKey, conversationId } = input;
+    const requestContext = getLatestRequestContext(conversationId) ?? {};
+    // Each attempt is a new Run with its own run id, on the same checkpoint.
+    const request = () => buildRunRequest({
+        text: "",
+        modelId: target.cursorModelId,
+        conversationId,
+        conversationGroupId: resolveConversationGroupId(sessionKey, conversationId),
+        conversationState: input.checkpoint,
+        parameterValues: target.parameterValues,
+        maxMode: target.maxMode,
+        action: "summarize",
+    });
+    trace(`summarize: conversationId=${conversationId} model=${target.cursorModelId} ` +
+        `checkpointBytes=${input.checkpoint.length}`);
+    // The whole Run follows a host Stop, not only its upload: OpenCode 2's
+    // compaction hook has no abort signal, and this Run is not in sessionManager,
+    // whose Stop handling covers turn Runs. A Stop before or during the summary
+    // cancels it, and nothing it returned is kept.
+    const stop = new AbortController();
+    const stopNow = () => { if (!stop.signal.aborted)
+        stop.abort(); };
+    const previousStop = sessionKey ? hostInterrupts.get(sessionKey) : undefined;
+    if (input.signal?.aborted || (previousStop && previousStop.reason !== "shutdown" && input.requestedAt < previousStop.at)) {
+        stopNow();
+    }
+    input.signal?.addEventListener("abort", stopNow, { once: true });
+    const unsubscribe = onHostInterrupt((stoppedSessionId, reason, at) => {
+        if (reason !== "shutdown" && stoppedSessionId && stoppedSessionId === sessionKey && input.requestedAt < at)
+            stopNow();
+    });
+    let latestCheckpoint;
+    let result;
+    try {
+        // An unusable summary (issue #208: `[toxicity=0]<bos>`) is asked for once
+        // more; a second one fails the compaction and the checkpoint stays.
+        for (let attempt = 1; !result;) {
+            if (stop.signal.aborted)
+                throw new CursorLocalCancellationError("Cursor summary cancelled");
+            latestCheckpoint = undefined;
+            try {
+                const stream = await openRunWithRequest(await input.credential.token(), {
+                    baseURL: target.agentBaseUrl,
+                    headers: input.options.headers,
+                }, request(), "summarize", {
+                    signal: stop.signal,
+                    stoppedWithSessionId: sessionKey,
+                    requestedAt: input.requestedAt,
+                    preserveLostRequest: true,
+                    verifiedConnection: true,
+                    ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+                });
+                result = await pumpSummarizeRun(stream, {
+                    conversationId,
+                    blobs: { conversationId },
+                    requestContext,
+                    heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
+                    signal: stop.signal,
+                    cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
+                    onCheckpoint: (bytes) => { latestCheckpoint = bytes; },
+                }, { endStreamError: connectFrameError });
+            }
+            catch (error) {
+                if (stop.signal.aborted)
+                    throw error;
+                if (isRejectedCredentialError(error) && input.credential.renewRejected()) {
+                    trace(`summarize: credential rejected conversationId=${conversationId} err=${error.message} — renewing the token and asking again`);
+                    continue;
+                }
+                if (!(error instanceof CursorUnusableSummaryError) || attempt >= MAX_SUMMARY_ATTEMPTS)
+                    throw error;
+                trace(`summarize: unusable summary conversationId=${conversationId} attempt=${attempt}: ${error.message}; asking again`);
+                attempt++;
+            }
+            if (stop.signal.aborted)
+                throw new CursorLocalCancellationError("Cursor summary cancelled");
+        }
+        if (sessionKey)
+            await restoreSessionState(sessionKey, opencodeGlobalCacheDir());
+        if (stop.signal.aborted)
+            throw new CursorLocalCancellationError("Cursor summary cancelled");
+    }
+    catch (error) {
+        // A failed summary ends the compaction. Replay-safe offline failures still
+        // wait in doStream; every other failure, including a Connect end-stream and
+        // a stream that never sends a frame, is final. OpenCode must not retry it
+        // or treat it as a context overflow.
+        // A Stop can race a transport failure. The pump reports that failure as it
+        // happened; this is the layer that keeps it a cancellation.
+        if (stop.signal.aborted || error instanceof CursorLocalCancellationError) {
+            throw error instanceof CursorLocalCancellationError
+                ? error
+                : new CursorLocalCancellationError("Cursor summary cancelled", error);
+        }
+        if (error instanceof CursorSummarizeError || isOfflineFailure(error))
+            throw error;
+        const message = error instanceof Error ? error.message : "Cursor summary failed";
+        throw new CursorSummarizeError(message, { cause: error });
+    }
+    finally {
+        unsubscribe();
+        input.signal?.removeEventListener("abort", stopNow);
+    }
+    // Only a summary that completed replaces the conversation's checkpoint.
+    if (sessionKey && (!isActiveConversationBinding(sessionKey, conversationId)
+        || getCheckpoint(conversationId) !== input.checkpoint
+        || peekLostRequest(sessionKey) !== input.expectedLostRequest
+        || pendingHostHistoryRewrite(opencodeGlobalCacheDir(), sessionKey) !== undefined
+        || postCompactionRebaseBySession.has(sessionKey)
+        || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+        || sessionManager.hasOpenRunElsewhere(sessionKey))) {
+        throw new CursorSummarizeError("Cursor compaction: this session changed during the summary", { failure: "session-changed" });
+    }
+    if (latestCheckpoint)
+        setCheckpoint(conversationId, latestCheckpoint);
+    trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`);
+    if (sessionKey && input.recordStepFor) {
+        beginEmittedStep(sessionKey, input.recordStepFor);
+        recordEmittedPart(sessionKey, input.recordStepFor, { type: "text-delta", delta: result.summary });
+        finishEmittedStep(sessionKey, input.recordStepFor);
+    }
+    if (sessionKey) {
+        // A summary update alone gives the host text but leaves Cursor's checkpoint unchanged.
+        if (latestCheckpoint && checkpointKey(latestCheckpoint) !== checkpointKey(input.checkpoint)) {
+            rememberBounded(answeredSummaryBySession, sessionKey, { checkpointKey: checkpointKey(latestCheckpoint), summary: result.summary });
+            // The replaced checkpoint held these notes, and the summary need not.
+            deferCheckpointHostNotes(sessionKey);
+            // Chronological instruction/agent updates lived on that checkpoint too.
+            reopenContextAdmissionAfterSummary(conversationId);
+        }
+        else {
+            answeredSummaryBySession.delete(sessionKey);
+        }
+        // OpenCode can compact instead of sending a wake's first model request.
+        // Save its notices with the new checkpoint before the host drops that history.
+        if (input.idleShellNotices?.length) {
+            const queued = new Set(undeliveredHostNotes(sessionKey));
+            const notes = filterHostBackgroundResultNotes(sessionKey, [...new Set(input.idleShellNotices)].filter((note) => !queued.has(note)), { deferToNextTurn: true });
+            if (notes.length)
+                appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }]);
+        }
+        // Summarized images are no longer in Cursor's context; the host's tail resends its own.
+        forgetHeldHistoryImages(sessionKey);
+        const identity = promptIdentityBySession.get(sessionKey);
+        await persistConversationState(opencodeGlobalCacheDir(), {
+            sessionKey,
+            conversationId,
+            requestContext,
+            toolCatalog: snapshotToolCatalog(sessionKey),
+            hostAgent: identity?.hostAgent,
+            systemPromptHash: identity?.systemPromptHash,
+            ...sessionHostNotes(sessionKey),
+        }).catch((error) => {
+            trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`);
+        });
+    }
+    return result.summary;
+}
+/**
+ * Summarize the session's Cursor conversation for a host compaction. `history`
+ * is the host transcript to import when Cursor does not hold it (Decision B).
+ */
+export async function summarizeForHostCompaction(input) {
+    const { modelId, options, callOptions, requestedAt } = input;
+    const sessionKey = opencodeSessionKey(callOptions);
+    const cacheDir = opencodeGlobalCacheDir();
+    const credential = callCredential(options);
+    const signal = callOptions.abortSignal;
+    const assertNotStopped = () => {
+        const stop = sessionKey ? hostInterrupts.get(sessionKey) : undefined;
+        if (signal?.aborted || (stop && stop.reason !== "shutdown" && requestedAt < stop.at)) {
+            throw new CursorLocalCancellationError("Cursor summary cancelled");
+        }
+    };
+    if (sessionKey)
+        beginShellCompletionCompaction(sessionKey);
+    try {
+        assertNotStopped();
+        const target = await resolveCompactionTarget(modelId, options, callOptions, credential).catch((error) => {
+            markCompactionFailure(error, "run-target");
+            throw error;
+        });
+        assertNotStopped();
+        return await summarizeForHostCompactionBody(input, {
+            sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt,
+        });
+    }
+    finally {
+        if (sessionKey)
+            endShellCompletionCompaction(sessionKey);
+    }
+}
+async function summarizeForHostCompactionBody(input, ctx) {
+    const { modelId, options, callOptions } = input;
+    const { sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt } = ctx;
+    let omittedLostText;
+    let lostRequestMessages;
+    let priorSteers = [];
+    let historyReplaced = false;
+    let previous;
+    if (sessionKey) {
+        const cursorOptions = callOptions.providerOptions?.cursor;
+        const rewrite = pendingHostHistoryRewrite(cacheDir, sessionKey);
+        if (rewrite !== undefined) {
+            await awaitHostHistoryRewrite(cacheDir, sessionKey);
+            if (pendingHostHistoryRewrite(cacheDir, sessionKey) !== rewrite) {
+                throw new CursorSummarizeError("Cursor compaction: the history rewrite changed before import", { failure: "session-changed" });
+            }
+        }
+        assertNotStopped();
+        // Another module copy holds this session's Run: one from an earlier plugin
+        // load, or another Location's. Its checkpoint and blobs are not here, so it
+        // saves and closes its Run first, and this copy reads the snapshot it left.
+        // A Run that was waiting on tool results is not complete: import.
+        let handedOverUnfinished = false;
+        if (sessionManager.hasOpenRunElsewhere(sessionKey)) {
+            const handoff = await requestRunHandoff(MODULE_COPY_ID, sessionKey);
+            trace(`summarize: run hand-off sessionKey=${sessionKey} released=${handoff.released} busy=${handoff.busy} unfinished=${handoff.unfinished}`);
+            if (handoff.busy || sessionManager.hasOpenRunElsewhere(sessionKey)) {
+                throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location", { failure: "run-owner" });
+            }
+            handedOverUnfinished = handoff.unfinished;
+            await restoreSessionState(sessionKey, cacheDir);
+            assertNotStopped();
+        }
+        const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey);
+        // A rewrite the turn path would reset for: still pending, restored from a
+        // snapshot, or announced on this call. The host replaced the history, so a
+        // Run still waiting on tools belongs to the discarded conversation.
+        historyReplaced = rewrite !== undefined || postCompactionRebaseBySession.has(sessionKey)
+            || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true;
+        let unfinished = handedOverUnfinished;
+        // A held turn can end without incorporating the host's tool results.
+        let drainedHeldTurn = false;
+        if (held && !held.closed && historyReplaced) {
+            const superseded = sessionManager.openSessionsStoppedWith(sessionKey)
+                .filter((open) => open.openCodeSessionId === sessionKey);
+            if (superseded.some((open) => sessionManager.isActivelyPumping(open))) {
+                throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy", { failure: "run-busy" });
+            }
+            for (const open of superseded) {
+                appendUndeliveredHostNotes(sessionKey, takeHostNoteInjections(open));
+                sessionManager.close(open, "superseded-by-new-run");
+            }
+        }
+        else if (held && !held.closed) {
+            // Cursor is inside a turn (the held Run waits on tool results). Neither host
+            // continues that Run after compacting, and Cursor CLI never compacts a busy
+            // conversation from the client, so end the turn the way a fresh turn would:
+            // deliver the results the host has, cancel the rest and drain to
+            // `turn_ended`. Then the conversation is idle and summarizes in place.
+            const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
+                toolResults: compactionToolResults(callOptions, input.history),
+                cancelReason: COMPACTION_PENDING_CANCEL_REASON,
+                // Neither plugin reads session permissions for a compaction call; the held turn's still apply.
+                sessionEditsDenied: held.sessionEditsDenied,
+                sessionPermissionsUnavailable: held.sessionPermissionsUnavailable,
+            }).catch((error) => {
+                markCompactionFailure(error, "held-run");
+                throw error;
+            });
+            trace(`summarize: ended the held turn sessionKey=${sessionKey} outcome=${prepared}`);
+            if (prepared === "busy") {
+                throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy", { failure: "run-busy" });
+            }
+            // Even a terminal drain needs a checkpoint after the acknowledgements
+            // for delivered tool results. Import if the checkpoint still lacks them.
+            drainedHeldTurn = prepared === "drained" && !held.checkpointMissingToolResults;
+            unfinished ||= prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn);
+            if (prepared === "settled-only") {
+                // Only the import brings the host's results over. Should it fail or be
+                // stopped, the next turn rebuilds from host history, after a restart too.
+                markCheckpointMissingToolResults(held, true);
+                await persistRunInProgress(held, "unfinished held turn");
+                // A Run that did not end stays open. The import does not supersede it
+                // as a new turn's Run would, and is refused beside it.
+                sessionManager.close(held, "superseded-by-new-run");
+            }
+            if (prepared !== "none")
+                await handOverHostAgentModeSwitch(sessionKey, held.sessionId);
+        }
+        // Every Run of this session is closed now. Notes one took but never
+        // checkpointed wait for the next turn, and this compaction's save keeps them.
+        releaseHostNoteInjections(sessionKey, "run-closed");
+        assertNotStopped();
+        const liveId = peekConversationId(sessionKey);
+        const checkpoint = getCheckpoint(liveId);
+        const lost = peekLostRequest(sessionKey);
+        previous = { conversationId: liveId, checkpoint, rewrite, lost };
+        // A turn drained here was Cursor's own: its history is not foreign.
+        const foreign = checkpoint?.length && !historyReplaced && !drainedHeldTurn
+            ? detectForeignHistory({ sessionKey, conversationId: liveId, prompt: input.history })
+            : undefined;
+        // The provider's last step ended in tool calls that no Run took results for
+        // (a restart, a lost Run, a host Stop): the checkpoint predates results the host has.
+        const step = getTurnProvenance(sessionKey);
+        const checkpointIncomplete = step?.conversationId === liveId && (step.checkpointIncomplete || step.unsavedResults);
+        const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0 && !step.imported;
+        // Even a Run that reached turn_ended can leave the request uncheckpointed.
+        // Use the same checkpoint identity as the ordinary turn's carry.
+        const lostRequest = !historyReplaced
+            && lost?.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint);
+        if (lostRequest) {
+            lostRequestMessages = compactionRequestMessages(input.history, lost.text, input.recordStep);
+            if (!lostRequestMessages) {
+                // The import appends it after the host's messages.
+                omittedLostText = lost.text;
+                lostRequestMessages = [input.history.length];
+            }
+        }
+        // OpenCode 1.x sends a serialized transcript with no assistant messages, so
+        // its plugin reports whether the latest answer was Cursor's. Another model's
+        // answer, or not knowing, means the checkpoint may miss turns: import.
+        const latestAnswer = callOptions.providerOptions?.cursor?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION];
+        const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown";
+        // The next turn rebuilds from host history over a steer Cursor never answered
+        // (`needsHostHistory`); a summary made in place would be dropped.
+        const unansweredSteer = needsHostHistory(sessionKey, undefined);
+        if (checkpoint?.length && !historyReplaced && !unfinished && !checkpointIncomplete
+            && !foreign && !owesResults && !hostSaysForeign && !lostRequest && !unansweredSteer) {
+            const idleShellNotices = !held && !input.recordStep
+                ? liveTail(input.history).notes.filter(isShellCompletionNote)
+                : undefined;
+            const summary = await runSummarizeAction({
+                target, credential, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
+                idleShellNotices,
+                expectedLostRequest: lost,
+                ...(input.recordStep ? { recordStepFor: liveId } : {}),
+            });
+            return { summary, mode: "live", conversationId: liveId };
+        }
+        priorSteers = earlySteerRecords(sessionKey);
+        trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
+            `reason=${historyReplaced ? "host-history-rewrite" : unfinished ? "unfinished-held-turn"
+                : checkpointIncomplete ? "incomplete-checkpoint" : foreign ? `foreign-history:${foreign}`
+                    : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
+                        : lostRequest ? "lost-request" : unansweredSteer ? "unanswered-steer" : "no-checkpoint"}`);
+    }
+    if (!omittedLostText && !input.history.some((message) => message.role === "user" || message.role === "assistant")) {
+        throw new CursorSummarizeError("Nothing to compact yet");
+    }
+    const cursorOptions = callOptions.providerOptions?.cursor;
+    const importCall = {
+        ...callOptions,
+        prompt: [
+            ...input.history,
+            ...(omittedLostText
+                ? [{ role: "user", content: [{ type: "text", text: omittedLostText }] }]
+                : []),
+            { role: "user", content: [{ type: "text", text: HISTORY_IMPORT_ACK }] },
+        ],
+        tools: callOptions.tools ?? [],
+        toolChoice: { type: "none" },
+        providerOptions: {
+            ...callOptions.providerOptions,
+            cursor: {
+                ...cursorOptions,
+                [CURSOR_COMPACTION_OPTION]: false,
+                [CURSOR_COMPACTION_HOOK_OPTION]: undefined,
+                // The imported conversation is the session's. A compaction call names the
+                // host's `compaction` agent (1.x) or none (2.x), never the session's own.
+                [CURSOR_HOST_AGENT_OPTION]: sessionKey ? promptIdentityBySession.get(sessionKey)?.hostAgent : undefined,
+            },
+        },
+    };
+    const imports = new Map();
+    let importRun;
+    const openImport = async (recovery) => {
+        assertNotStopped();
+        const session = await startSession(modelId, await credential.token(), credential, importCall, options, {
+            recovery,
+            importHistory: {
+                conversations: imports,
+                previousId: previous?.conversationId,
+                lostRequestMessages,
+                priorSteers: historyReplaced || input.recordStep ? [] : priorSteers,
+                hostMessageCount: input.history.length,
+            },
+            requestedAt,
+        }).catch((error) => {
+            // A turn cannot send a request again that Cursor may have received. Each
+            // import attempt seeds a conversation of its own, so a cut upload can.
+            const cut = error instanceof StreamWriteDrainError && error.cause instanceof CursorTransportError ? error.cause : undefined;
+            if (cut?.transient)
+                cut.replaySafe = true;
+            throw cut ?? error;
+        });
+        importRun = session;
+        cancelIfHostStoppedSince(session);
+        return session;
+    };
+    const retryBudget = newRetryBudget();
+    const retryPolicy = input.retryPolicy;
+    const retryOwner = { signal, stoppedWithSessionId: sessionKey, requestedAt };
+    // The compaction hook cannot perform a host retry. Own setup failures as
+    // well as streamed failures, with one budget for the entire import.
+    const openInitialImport = async () => {
+        let outage;
+        for (;;) {
+            try {
+                return await openImport();
+            }
+            catch (error) {
+                assertNotStopped();
+                const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor import setup failed" });
+                if (!failure.transient || !failure.replaySafe)
+                    throw error;
+                if (waitsForNetwork(failure, retryPolicy)) {
+                    outage ??= startOfflineWait();
+                    await waitForNetwork(outage, failure, retryOwner);
+                }
+                else {
+                    outage = undefined;
+                    reserveRetry(retryBudget, failure, retryPolicy.maxAttempts);
+                    await sleepForRetry(retryDelayMs(failure, retryBudget.retries, retryPolicy), retryOwner);
+                }
+            }
+        }
+    };
+    let phase = "history-import";
+    try {
+        const session = await pumpWithRecovery({
+            initialSession: await openInitialImport(),
+            abortSignal: signal,
+            retryPolicy,
+            retryBudget,
+            recover: openImport,
+            renewRejectedCredential: credential.renewRejected,
+        });
+        if (!session.closed) {
+            sessionManager.close(session);
+            throw new CursorSummarizeError("Cursor's import turn did not finish");
+        }
+        const conversationId = session.conversationId;
+        const checkpoint = getCheckpoint(conversationId);
+        if (!checkpoint?.length)
+            throw new CursorSummarizeError("Cursor's import turn returned no checkpoint");
+        assertNotStopped();
+        if (sessionKey && previous) {
+            // The import replaces the previous conversation only after its turn has
+            // finished with a checkpoint. Do not overwrite a newer turn or rewrite.
+            await restoreSessionState(sessionKey, cacheDir);
+            assertNotStopped();
+            if (!isActiveConversationBinding(sessionKey, previous.conversationId)
+                || getCheckpoint(previous.conversationId) !== previous.checkpoint
+                || pendingHostHistoryRewrite(cacheDir, sessionKey) !== previous.rewrite
+                || peekLostRequest(sessionKey) !== previous.lost
+                || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+                || sessionManager.hasOpenRunElsewhere(sessionKey)) {
+                throw new CursorSummarizeError("Cursor compaction: this session changed during the history import", { failure: "session-changed" });
+            }
+            restoreConversationBinding(sessionKey, conversationId);
+            const imported = imports.get(conversationId);
+            moveHostNotesToImport(sessionKey, imported?.seededText ?? "");
+            reportImportedShellNotices(sessionKey, imported?.seededShellNotices ?? []);
+            imports.delete(conversationId);
+            clearCompactionConversation(previous.conversationId);
+            acknowledgeHostHistoryRewrite(cacheDir, sessionKey);
+            postCompactionRebaseBySession.delete(sessionKey);
+            dropLostRequest(sessionKey);
+            // Suppress only an observed host copy that the replacement actually seeded.
+            forgetEarlySteerRecords(sessionKey, priorSteers.filter((steer) => !imported?.answeredSteers?.has(steer)));
+            steerAnsweringRuns.delete(sessionKey);
+            if (imported?.answeredSteers?.size) {
+                rememberSteerAnsweringRun(sessionKey, { ...session, openCodeSessionId: sessionKey });
+            }
+            forgetHeldHistoryImages(sessionKey);
+            trackTurnProvenance(sessionKey, conversationId, imported?.answer);
+            rememberPromptIdentity(sessionKey, { hostAgent: session.hostAgent, systemPromptHash: session.stableSystemPromptHash });
+            await persistTerminalCheckpoint({ ...session, openCodeSessionId: sessionKey });
+        }
+        phase = "summary-run";
+        const summary = await runSummarizeAction({
+            target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
+            ...(input.recordStep ? { recordStepFor: conversationId } : {}),
+        });
+        return { summary, mode: "import", conversationId };
+    }
+    catch (error) {
+        markCompactionFailure(error, phase);
+        throw error;
+    }
+    finally {
+        // A host Stop can take ownership of the stream from pumpWithRecovery. Its
+        // final drain may still update the staged checkpoint.
+        if (importRun) {
+            await cancelsInFlight.get(importRun);
+            if (!importRun.closed)
+                sessionManager.close(importRun);
+        }
+        for (const conversationId of imports.keys())
+            clearCompactionConversation(conversationId);
+    }
+}
+function clearCompactionConversation(conversationId) {
+    clearCheckpoint(conversationId);
+    clearConversationBlobs(conversationId);
+    clearFrozenRequestContext(conversationId);
+}
+function compactionUserText(text, classic) {
+    if (!classic || !text.startsWith("[User]: "))
+        return text;
+    // Serialized 1.x entries include the assistant's reply and tool output.
+    return text.slice("[User]: ".length)
+        .split(/\n\[(?:Assistant(?: reasoning| tool call)?\]: |Tool (?:result|error)\]: |Attached )/, 1)[0]
+        .trimEnd();
+}
+/**
+ * The indexes of the host messages that hold the lost request: one user message,
+ * or successive ones carried into one request; undefined when the host left it out. The request's own turn goes on
+ * after it, and an interrupted answer can separate the carried ones, so
+ * answers, tool steps and host notes in between do not count. OpenCode 1.x may
+ * leave the latest request out of its transcript, so there only the last one
+ * can be it: an older request with the same text was answered.
+ */
+function compactionRequestMessages(history, text, classic) {
+    const requests = history.flatMap((message, index) => {
+        if (message.role !== "user" || hostTailNote(message))
+            return [];
+        const body = compactionUserText(extractUserText(message), classic);
+        // OpenCode 1.x serializes notes as `[User]: …`; classify the body so a
+        // completion notice cannot hide a lost request (#150).
+        if (classic && isCompactionHostNoteText(body))
+            return [];
+        return [{ index, text: body }];
+    });
+    for (let end = requests.length; end > 0; end--) {
+        let start = end - 1;
+        let suffix = requests[start].text;
+        while (start > 0 && suffix.length < text.length)
+            suffix = `${requests[--start].text}\n\n${suffix}`;
+        if (suffix === text)
+            return requests.slice(start, end).map((request) => request.index);
+        if (classic)
+            return undefined;
+    }
+    return undefined;
+}
+/** Host-note shapes after classic `[User]:` unwrap (compaction transcript only). */
+function isCompactionHostNoteText(text) {
+    const trimmed = text.trim();
+    return wrappedHostNote(trimmed, SYSTEM_UPDATE_OPEN, SYSTEM_UPDATE_CLOSE)
+        || OPENCODE_INSTRUCTIONS.test(trimmed)
+        || isBackgroundResultHostNote(trimmed)
+        || isBackgroundCompletionNote(trimmed);
+}
+/**
+ * The tool results a compaction call carries for the held Run's pending execs.
+ * OpenCode 2's hook passes its messages, results included. OpenCode 1.x's
+ * prompt is a serialized transcript without result parts, so its plugin reads
+ * the latest step's results from the session (`opencodeCompactionToolResults`).
+ */
+function compactionToolResults(callOptions, history) {
+    // Notes OpenCode put after the latest step's results go with them, as on a continuation.
+    const trailing = extractTrailingToolResults(history).at(-1);
+    const fromPrompt = extractToolResults(history).map((result) => trailing?.notes?.length && result.toolCallId === trailing.toolCallId ? { ...result, notes: trailing.notes } : result);
+    const supplied = callOptions.providerOptions?.cursor?.[CURSOR_COMPACTION_TOOL_RESULTS_OPTION];
+    if (!Array.isArray(supplied) || supplied.length === 0)
+        return fromPrompt;
+    const content = supplied.flatMap((entry) => {
+        const result = entry;
+        const output = result?.output;
+        if (typeof result?.toolCallId !== "string" || typeof result.toolName !== "string")
+            return [];
+        if ((output?.type !== "text" && output?.type !== "error-text") || typeof output.value !== "string")
+            return [];
+        return [{ type: "tool-result", toolCallId: result.toolCallId, toolName: result.toolName,
+                output: { type: output.type, value: output.value } }];
+    });
+    const seen = new Set(fromPrompt.map((result) => result.toolCallId));
+    const fromSession = extractToolResults([{ role: "tool", content }]);
+    return [...fromPrompt, ...fromSession.filter((result) => !seen.has(result.toolCallId))];
+}
+/**
+ * The host history a compaction call carries, for the import (Decision B),
+ * without the host's own summary instructions. OpenCode 1.x sends one user
+ * message: its serialized transcript inside `<conversation>` (upstream 1.19.6
+ * `buildPrompt`), an optional `<prior-summary>`, then its template; the
+ * transcript is split at each `[User]:` entry so it fills the 5 prepended
+ * turns. A host that sends the conversation as messages gets them all but its
+ * final user message (the summary request). Any other single message (a
+ * plugin's custom `experimental.session.compacting` prompt) imports whole.
+ */
+export function compactionCallHistory(prompt) {
+    const turns = prompt.filter((message) => message.role !== "system");
+    let lastIndex = prompt.length - 1;
+    while (lastIndex >= 0 && prompt[lastIndex].role !== "user")
+        lastIndex--;
+    if (turns.length > 1 && lastIndex >= 0)
+        return prompt.slice(0, lastIndex);
+    const last = lastIndex >= 0 ? prompt[lastIndex] : undefined;
+    const text = last ? extractUserText(last) : "";
+    if (!text || text === ".")
+        return [];
+    const block = (tag) => {
+        const open = text.indexOf(`<${tag}>\n`);
+        const close = text.lastIndexOf(`\n</${tag}>`);
+        return open >= 0 && close > open ? text.slice(open + tag.length + 3, close) : undefined;
+    };
+    const conversation = block("conversation");
+    const user = (body) => ({ role: "user", content: [{ type: "text", text: body }] });
+    if (conversation === undefined)
+        return [user(text)];
+    const prior = block("prior-summary");
+    const entries = conversation.split(/\n\n(?=\[User\]: )/).map((entry) => entry.trim()).filter(Boolean);
+    return [...(prior ? [user(`[Summary of the conversation before these turns]\n${prior}`)] : []), ...entries.map(user)];
+}
+/** The stream a compaction call returns: the summary as text, nothing billed. */
+function compactionSummaryStream(summary, mode) {
+    return new ReadableStream({
+        start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "text-start", id: "cursor-summary" });
+            controller.enqueue({ type: "text-delta", id: "cursor-summary", delta: summary });
+            controller.enqueue({ type: "text-end", id: "cursor-summary" });
+            controller.enqueue({
+                type: "finish",
+                finishReason: { unified: "stop", raw: undefined },
+                usage: emptyLanguageModelV3Usage(),
+                providerMetadata: {
+                    copilot: { totalNanoAiu: 0 },
+                    cursor: { usageVersion: 3, occupancyOnly: true, compactionMode: mode },
+                },
+            });
+            controller.close();
+        },
+    });
+}
+/**
+ * A compaction call (1.x: the compaction agent's doStream; 2.x: only the
+ * hook's own call, since the hook answers the host before its model call).
+ */
+async function compactionStream(modelId, options, callOptions, retryPolicy, requestedAt) {
+    const cursorOptions = callOptions.providerOptions?.cursor;
+    const hookMark = cursorOptions?.[CURSOR_COMPACTION_HOOK_OPTION];
+    if (typeof hookMark === "string" && hookMark !== "hook") {
+        // 2.x: the compaction hook declined (background precompute) or failed. A
+        // final error, never a 413 or an overflow phrase, so OpenCode neither
+        // shrinks nor retries and records `compaction.failed`.
+        const reason = cursorOptions?.[CURSOR_COMPACTION_FAILURE_OPTION];
+        const failure = hookMark === "failed" && typeof reason === "string" && Object.hasOwn(compactionFailureMessages, reason)
+            ? reason
+            : undefined;
+        const message = failure
+            ? compactionFailureMessages[failure]
+            : hookMark === "declined" ? "Cursor compaction declined" : "Cursor compaction failed";
+        trace(`compaction: host model call after hook=${hookMark} reason=${failure ?? "-"} — failing without a Run`);
+        throw new CursorSummarizeError(message, { failure });
+    }
+    // Failures reject like any Run setup failure (doStream's wrapper): host-shaped,
+    // final unless replay-safe and offline, and a Stop is a local cancellation.
+    const { summary, mode } = await summarizeForHostCompaction({
+        modelId,
+        options,
+        callOptions,
+        history: hookMark === "hook" ? callOptions.prompt : compactionCallHistory(callOptions.prompt),
+        // 2.x opens its next request with the summary as a checkpoint message, not an assistant turn.
+        recordStep: hookMark !== "hook",
+        retryPolicy,
+        requestedAt,
+    });
+    return { stream: compactionSummaryStream(summary, mode) };
+}
 async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBudget, requestedAt) {
     await restoreSessionState(opencodeSessionKey(callOptions), opencodeGlobalCacheDir());
+    if (isCompactionCall(callOptions, opencodeSessionKey(callOptions))) {
+        return compactionStream(modelId, options, callOptions, retryPolicy, requestedAt);
+    }
     const rewriteSessionKey = opencodeSessionKey(callOptions);
     const rewriteTools = extractTools(callOptions);
     const hostHistoryRewrite = rewriteSessionKey
@@ -790,29 +1597,22 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
         // A held exec belongs to the history the host just replaced. Its results
         // must seed the compacted prompt, never continue the old server Run.
         for (const held of sessionManager.openSessionsStoppedWith(rewriteSessionKey)) {
-            // Notes its user turn carried live only on this Run; the rebased seed
-            // carries them again unless its history already holds them.
-            if (held.openCodeSessionId) {
-                appendUndeliveredHostNotes(held.openCodeSessionId, [...(held.userTurnHostNotes ?? []), ...takeHostNoteInjections(held)]);
-            }
+            // The rebased seed carries its notes again unless its history already holds them.
+            if (held.openCodeSessionId)
+                appendUndeliveredHostNotes(held.openCodeSessionId, takeHostNoteInjections(held));
             sessionManager.close(held, "superseded-by-new-run");
         }
     }
     const withoutAnswered = await leaveOutAnsweredEarlySteers(callOptions.prompt, opencodeSessionKey(callOptions));
     if (withoutAnswered === "all")
-        return { stream: answeredSteerStream() };
+        return { stream: finishedHostStepStream() };
     if (withoutAnswered)
         callOptions = { ...callOptions, prompt: withoutAnswered };
     const prompt = callOptions.prompt;
-    // The Bearer token is resolved for every Run this call opens, including
-    // recovery Runs after a long-held tool: a host `getAccessToken` (or the
-    // apiKey exchange) renews it, so a Run never starts on a token that expired
-    // while the turn was in progress. A held Run being continued keeps the
-    // token it was opened with. After Cursor rejects the credential, the next
-    // open asks the source for a forced renewal.
-    let forceCredentialRefresh = false;
-    const credentialRenewable = Boolean(options.getAccessToken)
-        || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey));
+    // Every Run this call opens resolves its own token, recovery Runs after a
+    // long-held tool included. A held Run being continued keeps the token it was
+    // opened with.
+    const credential = callCredential(options);
     let prefetchedToken;
     const recoveryStop = new AbortController();
     const runSignal = callOptions.abortSignal
@@ -822,14 +1622,9 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
     // replacement session here must be a single attempt; otherwise setup retry
     // loops nest inside recovery and `maxAttempts` no longer caps total Runs.
     const openSession = async (startOptions) => {
-        const forceRefresh = forceCredentialRefresh;
-        forceCredentialRefresh = false;
-        const prefetched = prefetchedToken;
+        const token = prefetchedToken ?? await credential.token();
         prefetchedToken = undefined;
-        const token = prefetched !== undefined && !forceRefresh
-            ? prefetched
-            : await resolveRunBearerToken(options, forceRefresh);
-        const opened = await startSession(modelId, token, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt });
+        const opened = await startSession(modelId, token, credential, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt });
         cancelIfHostStoppedSince(opened);
         return opened;
     };
@@ -846,18 +1641,60 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
         if (steered)
             ({ results: trailingToolResults, session } = steered);
     }
+    if (!session && trailingToolResults.length > 0) {
+        const sessionKey = opencodeSessionKey(callOptions);
+        const settled = trailingToolResults.map(result => sessionManager.settledResult(sessionKey, result));
+        const last = settled.at(-1);
+        if (sessionKey && last && settled.every(turn => turn !== undefined)) {
+            const replayNotes = collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? []));
+            await saveSettledToolReplay(sessionKey, last.conversationId, callOptions.abortSignal, () => {
+                const seen = new Set(undeliveredHostNotes(sessionKey).map(hostNoteHash));
+                for (const turn of new Set(settled)) {
+                    for (const hash of turn.noteHashes)
+                        seen.add(hash);
+                }
+                const notes = [];
+                // Counts a completion as reported, so it runs only where the note is kept.
+                for (const note of filterHostBackgroundResultNotes(sessionKey, replayNotes)) {
+                    const hash = hostNoteHash(note);
+                    last.noteHashes.add(hash);
+                    if (seen.has(hash))
+                        continue;
+                    seen.add(hash);
+                    // The replay keeps this note for a real user turn. A wake repeating
+                    // it can also finish quietly, including after a restart.
+                    deferShellNotice(sessionKey, note);
+                    notes.push(note);
+                }
+                if (notes.length) {
+                    appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }]);
+                }
+                const recorded = recordSettledToolNotice(sessionKey, last.conversationId, last.notice);
+                if (recorded || notes.length) {
+                    return { hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)) };
+                }
+                return undefined;
+            });
+            trace("continuation: host repeated settled tool results — ending without opening a Run");
+            return { stream: finishedHostStepStream(last.notice) };
+        }
+    }
+    if (!session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions)) {
+        trace("fresh turn: every background notice is already settled — ending without opening a Run");
+        return { stream: finishedHostStepStream() };
+    }
     // A restarted process cannot resume a CreatePlan interaction from its old
     // checkpoint: it predates persistence/review and could request the write again.
     const mayStartPlanTurn = !isCompactionCall(callOptions, opencodeSessionKey(callOptions))
         && computeAllowTools(extractTools(callOptions).length, callOptions.toolChoice);
     if (!session && interruptedPlanContinuation(prompt, opencodeSessionKey(callOptions), mayStartPlanTurn)) {
-        return { stream: answeredSteerStream(PLAN_INTERRUPTED_NOTICE) };
+        return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) };
     }
     // A call that must open a Run gets its credential before it changes any
     // session state (plan mode, finishing the prior held Run), so a login that
     // cannot be renewed fails the turn without side effects.
     if (!session)
-        prefetchedToken = await resolveRunBearerToken(options);
+        prefetchedToken = await credential.token();
     // A host may submit an already rendered plan through its canonical stage
     // tool after the Cursor Run has ended. The next call carries that tool result
     // without a Cursor exec id; reconcile the approved mode before a fresh Run.
@@ -915,7 +1752,7 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
         // Delivery itself may have lost the held Run. Do not rebase that failed
         // plan continuation onto a checkpoint from before the host mutation.
         if (interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
-            return { stream: answeredSteerStream(PLAN_INTERRUPTED_NOTICE) };
+            return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) };
         }
         if (!session && trailingToolResults.length > 0) {
             // True continuation (prompt ends with tool results) but the held-open Run
@@ -989,10 +1826,14 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
                     unfinishedPrior = true;
                     trace("fresh turn: an early steer of an unfinished Run is not where the checkpoint has it — rebasing from host history");
                 }
+                if (!unfinishedPrior && !lifecycleCall && sessionKey && hasUnsavedResults(sessionKey)) {
+                    unfinishedPrior = true;
+                    trace("fresh turn: the checkpoint lacks tool results of an unfinished turn — rebasing from host history");
+                }
                 // Without TurnEnded, the checkpoint may predate completed side effects.
                 // Include their host results instead of resuming that model step.
                 const newUserTurn = liveUserTurn(prompt);
-                if (!lifecycleCall && !isCompactionCall(callOptions, sessionKey) && newUserTurn && newUserTurn.text !== ".") {
+                if (!lifecycleCall && newUserTurn && newUserTurn.text !== ".") {
                     clearPlanOperations(sessionKey);
                 }
                 session = await openSession(unfinishedPrior
@@ -1000,8 +1841,12 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
                     : undefined);
                 // A helper Run (title, lifecycle) or a compaction Run is not the user's next turn.
                 if (session.openCodeSessionId && !session.postCompactionRebase) {
+                    const takenOver = needsHostHistory(sessionKey, undefined);
                     clearUnansweredEarlySteers(sessionKey);
                     steerAnsweringRuns.delete(session.openCodeSessionId);
+                    // The reset saved these receipts in case this Run did not open.
+                    if (takenOver)
+                        await persistRunInProgress(session, "rebuilt Run");
                 }
             }
         }
@@ -1054,14 +1899,13 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
                                 trace(`recovery: history-check hostSessionId=${failed.openCodeSessionId} sessionId=${failed.sessionId} ` +
                                     `reason=${reason} execs=${coverage.hostExecs} terminalReads=${answers["terminal-read"] ?? 0} ` +
                                     `missingReads=${answers["missing-read"] ?? 0} editHandshakes=${answers["edit-handshake"] ?? 0} ` +
-                                    `attachmentReads=${answers["task-attachment"] ?? 0} results=${completed.size} pending=${failed.pending.size}`);
+                                    `attachmentReads=${answers["task-attachment"] ?? 0} forceBackground=${answers["force-background"] ?? 0} ` +
+                                    `results=${completed.size} pending=${failed.pending.size}`);
                                 return reason === "completed-tool-results";
                             },
                             recover: (recovery) => openSession({ recovery }),
                             onSession: (next) => { activeSession = next; },
-                            ...(credentialRenewable
-                                ? { renewRejectedCredential: () => { forceCredentialRefresh = true; } }
-                                : {}),
+                            renewRejectedCredential: credential.renewRejected,
                         });
                     }
                     finally {
@@ -1094,9 +1938,14 @@ async function doStreamImpl(modelId, options, callOptions, retryPolicy, retryBud
                     trace(`pull: pump threw (cleaning up): ${e.message}`);
                     // A Run the host stopped is drained and closed by its cancel.
                     if (!activeSession.hostInterrupted) {
-                        // Only the snapshot carries a request Cursor never checkpointed
-                        // past a restart; a failed Run reaches no other save.
-                        if (hasLostRequest(activeSession.openCodeSessionId)) {
+                        const failedSessionKey = activeSession.openCodeSessionId;
+                        const openRun = sessionManager.findOpenByOpenCodeSessionId(failedSessionKey);
+                        const saveSteers = needsHostHistory(failedSessionKey, undefined)
+                            && (!openRun || openRun === activeSession)
+                            && !sessionManager.hasOpenRunElsewhere(failedSessionKey);
+                        // A failed Run has no TurnEnded save. Keep recovery records with
+                        // the checkpoint before returning the error to the host.
+                        if (hasLostRequest(failedSessionKey) || saveSteers || activeSession.checkpointMissingToolResults) {
                             await persistRunInProgress(activeSession, "failed Run");
                         }
                         sessionManager.close(activeSession);
@@ -1141,7 +1990,6 @@ export async function pumpWithRecovery(input) {
     };
     const retryBudget = input.retryBudget ?? newRetryBudget();
     const maxRecoveries = retryPolicy.maxAttempts === undefined ? 13 : retryPolicy.maxAttempts - 1;
-    let credentialRenewed = false;
     // As in Cursor CLI's Run retry loop: an attempt without a checkpoint of its
     // own resumes the latest one this turn received, and two resumed attempts
     // that streamed without saving a new checkpoint stop the automatic retries.
@@ -1169,17 +2017,14 @@ export async function pumpWithRecovery(input) {
             turnCheckpoint = undefined;
             turnCheckpointImages = undefined;
         }
-        // Host notes the failed Run never acknowledged belong to this turn.
+        // Host notes the failed Run never checkpointed belong to this turn.
         const unackedNotes = takeHostNoteInjections(pumpedSession);
         const unackedNoteCount = unackedNotes.reduce((count, batch) => count + batch.notes.length, 0);
         if (recovery.kind === "rebase" && pumpedSession.openCodeSessionId) {
             // A replacement seed may omit old read outputs or have rewritten history.
             // Restore notes before opening it; startSession removes only notes its
-            // actual seed contains. Initial user-action notes also need this transfer
-            // when the attempt failed before obtaining a checkpoint.
-            appendUndeliveredHostNotes(pumpedSession.openCodeSessionId, [
-                ...(pumpedSession.userTurnHostNotes ?? []), ...unackedNotes,
-            ]);
+            // actual seed contains.
+            appendUndeliveredHostNotes(pumpedSession.openCodeSessionId, unackedNotes);
         }
         let next;
         try {
@@ -1200,9 +2045,10 @@ export async function pumpWithRecovery(input) {
                 execs: pumpedSession.replaySafety?.execs?.slice(),
                 announcedCalls: pumpedSession.replaySafety?.announcedCalls?.slice(),
                 catalogCalls: pumpedSession.replaySafety?.catalogCalls && { ...pumpedSession.replaySafety.catalogCalls },
+                waitCalls: pumpedSession.replaySafety?.waitCalls
+                    && Object.assign(Object.create(null), pumpedSession.replaySafety.waitCalls),
                 appendedInjections: pumpedSession.replaySafety?.appendedInjections?.slice(),
             };
-            next.userTurnHostNotes = pumpedSession.userTurnHostNotes;
             next.usageEstimate = { ...pumpedSession.usageEstimate };
             // The resumed Run sends no images; the cut Run's are in the checkpoint it resumes.
             if (next.historyImages && turnCheckpointImages?.length && checkpoint === turnCheckpoint) {
@@ -1254,6 +2100,7 @@ export async function pumpWithRecovery(input) {
     };
     for (let attempt = 0;; attempt++) {
         const pumpedSession = session;
+        const outputTokensAtStart = pumpedSession.usageEstimate.outputTokens;
         const pumpStartedAt = Date.now();
         const pumpOwner = Symbol("cursor-pump");
         // A Run that opened proves the network worked; a later outage gets its own window.
@@ -1303,6 +2150,9 @@ export async function pumpWithRecovery(input) {
                 // Only the pass that opened a Run sees a gzip refusal. A Run held for tools must not keep its request.
                 pumpedSession.resendRunRequest = undefined;
             }
+            // The host received a step, so a later stall is not consecutive with an
+            // earlier one: the 180 s stall window starts again at the next stall.
+            retryBudget.stallStartedAt = undefined;
             if (pumpedSession.closed && pumpedSession.pending.size === 0) {
                 forgetRetryBudget(pumpedSession.openCodeSessionId, retryBudget);
             }
@@ -1342,23 +2192,23 @@ export async function pumpWithRecovery(input) {
             // replacement may renew and resume its checkpoint without replaying tools.
             const untouchedCheckpointResume = resumedAttempt && checkpoint !== undefined
                 && failure.replayBarrier === undefined && !failure.checkpointUnusable;
-            if (input.renewRejectedCredential
-                && !credentialRenewed
-                && isRejectedCredentialError(failure)
-                && (failure.replaySafe || untouchedCheckpointResume)) {
-                credentialRenewed = true;
+            if (isRejectedCredentialError(failure)
+                && (failure.replaySafe || untouchedCheckpointResume)
+                && input.renewRejectedCredential?.()) {
                 trace(`Run credential rejected: sessionId=${pumpedSession.sessionId} err=${failure.message} ` +
                     `— renewing the token and reopening once`);
                 sessionManager.close(pumpedSession, "remote-error", failure);
-                input.renewRejectedCredential();
                 await reopenAttempt(pumpedSession, failure, checkpoint);
                 attempt--;
                 continue;
             }
             if (!failure.transient)
                 throw failure;
+            // Discarded reasoning/text cannot block replay, but it still shows a
+            // resumed Run streamed without advancing its checkpoint.
+            const discardedOutput = !input.controller && pumpedSession.usageEstimate.outputTokens > outputTokensAtStart;
             if (!pumpedSession.resumeCheckpoint && !pumpedSession.checkpointRevoked
-                && resumedAttempt && failure.replayBarrier) {
+                && resumedAttempt && (failure.replayBarrier || discardedOutput)) {
                 noProgressResumes++;
                 if (noProgressResumes >= 2) {
                     trace(`Run resume made no progress: sessionId=${pumpedSession.sessionId} resumes=${noProgressResumes} ` +
@@ -1374,17 +2224,18 @@ export async function pumpWithRecovery(input) {
             // when we can still resume or replay safely. A stateful turn with no
             // checkpoint stays fail-closed: waiting does not make that replay safe.
             const canRecoverOffline = failure.replaySafe || checkpoint !== undefined || historyRecovery;
+            const retryOwner = {
+                signal: input.abortSignal,
+                stoppedWithSessionId: stoppedWith(pumpedSession),
+                requestedAt: pumpedSession.requestedAt ?? pumpedSession.createdAt,
+            };
             if (canRecoverOffline && waitsForNetwork(failure, retryPolicy)) {
                 outage ??= startOfflineWait();
                 trace(`Run offline: sessionId=${pumpedSession.sessionId} code=${failure.code ?? "none"} ` +
                     `attempt=${outage.attempts + 1} err=${failure.message} — waiting for the network`);
                 retryBudget.stallStartedAt = undefined;
                 sessionManager.close(pumpedSession, "remote-error", failure);
-                await waitForNetwork(outage, failure, {
-                    signal: input.abortSignal,
-                    stoppedWithSessionId: stoppedWith(pumpedSession),
-                    requestedAt: pumpedSession.requestedAt ?? pumpedSession.createdAt,
-                });
+                await waitForNetwork(outage, failure, retryOwner);
                 await reopenAttempt(pumpedSession, failure, checkpoint);
                 attempt--;
                 continue;
@@ -1395,7 +2246,6 @@ export async function pumpWithRecovery(input) {
                 if (failure.replayBarrier === "output-only" && !pumpedSession.checkpointRevoked) {
                     trace(`Run interrupted after output only: sessionId=${pumpedSession.sessionId} — leaving the retry to the host`);
                     reserveRetry(retryBudget, failure, retryPolicy.maxAttempts);
-                    retryBudget.hostRetryPending = true;
                     throw hostRetryError(failure);
                 }
                 trace(`recovery: suppressed hostSessionId=${pumpedSession.openCodeSessionId} sessionId=${pumpedSession.sessionId}`);
@@ -1405,9 +2255,9 @@ export async function pumpWithRecovery(input) {
             trace(`Run interrupted: sessionId=${pumpedSession.sessionId} attempt=${attempt + 1}/${maxRecoveries} ` +
                 `err=${failure.message} — ${checkpoint ? `resuming ${checkpoint.length}B checkpoint` : "rebasing fresh Run"}`);
             sessionManager.close(pumpedSession, "remote-error", failure);
-            const delayMs = retryDelayMs(failure, attempt + 1, retryPolicy);
+            const delayMs = retryDelayMs(failure, input.controller ? attempt + 1 : retryBudget.retries, retryPolicy);
             trace(`Run retry backoff: attempt=${attempt + 1}/${maxRecoveries} delayMs=${delayMs}`);
-            await sleepForRetry(delayMs, input.abortSignal);
+            await sleepForRetry(delayMs, retryOwner);
             await reopenAttempt(pumpedSession, failure, checkpoint);
         }
         finally {
@@ -1567,12 +2417,29 @@ async function writeExecHeartbeats(session, generation) {
 onCopyStateReplaced((sessionKey) => {
     postCompactionRebaseBySession.delete(sessionKey);
     undeliveredHostNotesBySession.delete(sessionKey);
-    interruptedRunHostNotesBySession.delete(sessionKey);
+    checkpointHostNotesBySession.delete(sessionKey);
     steerAnsweringRuns.delete(sessionKey);
     promptIdentityBySession.delete(sessionKey);
     toolCatalogBySession.delete(sessionKey);
     mirroredTodosBySession.delete(sessionKey);
 });
+async function saveSettledToolReplay(sessionKey, conversationId, signal, applyReplay) {
+    const cacheDir = opencodeGlobalCacheDir();
+    for (let attempt = 0; attempt < 3; attempt++) {
+        signal?.throwIfAborted();
+        if (attempt > 0)
+            await restoreSessionState(sessionKey, cacheDir);
+        const handled = await persistSettledToolReplay(cacheDir, sessionKey, conversationId, applyReplay).catch(error => {
+            // The write lane invalidates the stale disk snapshot on failure.
+            // The notes and notice remain on this copy for the next turn.
+            trace(`conversation persistence: settled tool replay save failed sessionKey=${sessionKey}: ${String(error)}`);
+            return true;
+        });
+        if (handled)
+            return;
+    }
+    throw new CursorTransportError("Cursor session is still updating the tool continuation");
+}
 /** Restore receipts before matching a promoted copy, which may need no Run at all. */
 async function restoreSessionState(sessionKey, cacheDir) {
     if (sessionKey) {
@@ -1595,7 +2462,7 @@ async function restoreSessionState(sessionKey, cacheDir) {
         if (restored?.postCompactionRebase)
             rememberPostCompactionRebase(sessionKey);
         if (restored)
-            restoreInterruptedRunHostNotes(sessionKey, restored.runHostNote, restored.hostNote);
+            restoreCheckpointHostNotes(sessionKey, restored.runHostNote, restored.hostNote);
         restorePersistedHostNotes(sessionKey, restored?.hostNote);
         if (restored?.toolCatalog.length)
             restoreTurnToolCatalog(sessionKey, restored.toolCatalog);
@@ -1613,11 +2480,13 @@ async function restoreSessionState(sessionKey, cacheDir) {
 }
 /** Own cancellation until an opening Run has uploaded its request and can be registered. */
 async function openRunWithRequest(token, options, request, operation, owner) {
+    const runOptions = { ...options, readIdleMs: owner.readIdleMs, verifiedConnection: owner.verifiedConnection };
     let stream;
     let cancelled = false;
     const cancel = () => {
         cancelled = true;
-        dropLostRequest(owner.stoppedWithSessionId);
+        if (!owner.preserveLostRequest)
+            dropLostRequest(owner.stoppedWithSessionId);
         stream?.destroy();
     };
     // Only the opening phase follows this signal. The host's later tool-calls
@@ -1636,7 +2505,7 @@ async function openRunWithRequest(token, options, request, operation, owner) {
         await compressRunRequestAhead(request);
         if (cancelled)
             throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`);
-        stream = await bidiRunStream(token, options);
+        stream = await bidiRunStream(token, runOptions);
         if (cancelled)
             throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`);
         try {
@@ -1645,10 +2514,10 @@ async function openRunWithRequest(token, options, request, operation, owner) {
         catch (error) {
             // A server without gzip can refuse before reading the body, which fails a large upload.
             if (cancelled || !stream.compressionRejected?.())
-                throw error;
+                throw await uploadFailure(stream, error);
             trace(`Run compression: ${operation} refused while uploading; sending it once more uncompressed`);
             stream.destroy();
-            stream = await bidiRunStream(token, options);
+            stream = await bidiRunStream(token, runOptions);
             if (cancelled)
                 throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`);
             await writeWithBackpressure(stream, request, operation);
@@ -1668,7 +2537,73 @@ async function openRunWithRequest(token, options, request, operation, owner) {
         unsubscribe();
     }
 }
-async function startSession(modelId, token, callOptions, options, startOptions) {
+/**
+ * A reset replaces the saved conversation too. Steer receipts, waiting host
+ * notes and shell watches belong to the session, not to the replaced checkpoint,
+ * and this turn can still fail before its Run opens: save them with the new
+ * conversation, which a restart then seeds from host history. With none of them,
+ * nothing is kept.
+ */
+async function replaceSavedConversation(cacheDir, sessionKey, bound, workspaceRoot, mergedConfig) {
+    releaseHostNoteInjections(sessionKey, "run-closed");
+    deferCheckpointHostNotes(sessionKey);
+    try {
+        if (!serializeEarlySteers(sessionKey) && undeliveredHostNotes(sessionKey).length === 0
+            && !encodeShellCompletions(sessionKey)) {
+            await clearPersistedConversationState(cacheDir, sessionKey, bound.previousId);
+            return;
+        }
+        let requestContext = getFrozenRequestContext(bound.conversationId);
+        if (!requestContext) {
+            // The context LRU can evict a base while this copy still owns the latest
+            // snapshot. Retain the workspace base from disk before replacing it.
+            const saved = await getPersistedConversation(cacheDir, sessionKey);
+            if (saved && saved.conversationId === bound.previousId) {
+                requestContext = saved.requestContext;
+                setFrozenRequestContext(bound.conversationId, requestContext);
+            }
+            else {
+                const built = await getOrBuildRequestContext(bound.conversationId, { workspaceRoot, mergedConfig });
+                requestContext = built.context;
+            }
+        }
+        await persistConversationState(cacheDir, {
+            sessionKey,
+            conversationId: bound.conversationId,
+            requestContext,
+            toolCatalog: snapshotToolCatalog(sessionKey),
+            hostAgent: promptIdentityBySession.get(sessionKey)?.hostAgent,
+            ...sessionHostNotes(sessionKey),
+        });
+    }
+    catch (error) {
+        trace(`conversation persistence: reset save failed sessionKey=${sessionKey}: ${String(error)}`);
+    }
+}
+/**
+ * Cursor can answer before it has read the whole request, and that answer is
+ * then the failure: an HTTP or gRPC status, or a Connect error as the only
+ * frame of the response. Without one, the buffered request's fate is unknown.
+ */
+async function uploadFailure(stream, error) {
+    if (!(error instanceof StreamWriteDrainError) || !(error.cause instanceof CursorProviderError))
+        return error;
+    const { cause } = error;
+    if (cause instanceof CursorLocalCancellationError)
+        return error;
+    if (cause.origin !== "transport")
+        return cause;
+    try {
+        for await (const frame of stream.frames()) {
+            if (!(frame.flags & 0x02) || frame.payload.length === 0)
+                break;
+            return connectFrameError(new TextDecoder().decode(decodeFramePayload(frame)));
+        }
+    }
+    catch { /* the connection broke without an answer */ }
+    return error;
+}
+async function startSession(modelId, token, credential, callOptions, options, startOptions) {
     const continuationPolicy = resolveContinuationPolicy(options.continuation);
     const prompt = callOptions.prompt;
     const incomingTools = extractTools(callOptions);
@@ -1678,7 +2613,10 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
     const providerOptions = callOptions.providerOptions?.cursor;
     const hostAgent = hostAgentFromCallOptions(callOptions);
     const sessionEditsDenied = sessionEditsDeniedFromCallOptions(callOptions);
-    const isCompaction = isCompactionCall(callOptions, sessionKey);
+    // A compaction call never opens a turn Run (see `compactionStream`); only
+    // the provider's own history-import turn takes these branches.
+    const historyImport = startOptions?.importHistory;
+    const isCompaction = historyImport !== undefined;
     const toolState = await resolveTurnToolState({
         sessionKey,
         incomingTools,
@@ -1722,18 +2660,20 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
     // and warm turns must not pay for a second disk read.
     const mergedConfig = await loadMergedConfig(workspaceRoot);
     const knownMcpServers = Object.keys(mergedConfig.mcp ?? {});
-    const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, isCompaction, workspaceRoot, {
+    // An import turn starts the conversation the next turns continue, so its
+    // frozen baseline carries the ordinary guidance.
+    const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, false, workspaceRoot, {
         knownMcpServers,
-        allowTools,
+        allowTools: allowTools || isCompaction,
     });
     // Prompt-identity diagnostics are filled after Context Epoch admission below
     // (baseline hash is the epoch baseline, not a per-turn host hash).
     let frozenSystemPromptHash;
     const resetState = resolveTurnConversationReset({
         // Title/helpers cannot consume the durable main conversation's rebase.
-        sessionKey: ephemeralRun ? undefined : sessionKey,
-        isCompaction,
-        historyRewrite: !ephemeralRun && (providerOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
+        sessionKey: ephemeralRun || isCompaction ? undefined : sessionKey,
+        historyImport: isCompaction,
+        historyRewrite: !ephemeralRun && !isCompaction && (providerOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
             || (!!sessionKey && await awaitHostHistoryRewrite(cacheDir, sessionKey))),
     });
     // Cursor could not restore the stored checkpoint (missing blobs) before this
@@ -1757,13 +2697,22 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
     // system prompt and OpenCode's newly compacted history.
     let bound = resuming
         ? { conversationId: resumeRecovery.conversationId, reset: false, previousId: undefined }
-        : bindConversationId(sessionKey, {
+        : bindConversationId(isCompaction ? undefined : sessionKey, {
             reset: resetState.reset || recovery?.kind === "rebase" || !!foreignHistory,
             ephemeral: ephemeralRun,
         });
-    if (sessionKey && !ephemeralRun) {
+    if (historyImport && !resuming) {
+        historyImport.conversations.set(bound.conversationId, {});
+        if (historyImport.previousId) {
+            transferFrozenRequestContext(historyImport.previousId, bound.conversationId, true);
+        }
+    }
+    if (sessionKey && !ephemeralRun && !isCompaction) {
         if (bound.reset)
             acknowledgeHostHistoryRewrite(cacheDir, sessionKey);
+        // The host's new history replaces the conversation these steers waited in, also when this Run then fails to open.
+        if (resetState.reset)
+            clearUnansweredEarlySteers(sessionKey);
         trackTurnProvenance(sessionKey, bound.conversationId);
     }
     let conversationState = ephemeralRun
@@ -1795,24 +2744,44 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
     const resetReason = forcedResetReason
         ?? (recovery?.kind === "rebase" ? "interrupted-run" : (resetState.reason ?? "unknown"));
     if (bound.reset) {
-        if (sessionKey) {
+        if (sessionKey && !isCompaction) {
             forgetHeldHistoryImages(sessionKey);
-            await clearPersistedConversationState(cacheDir, sessionKey, bound.previousId).catch((error) => {
-                trace(`conversation persistence: reset cleanup failed sessionKey=${sessionKey}: ${String(error)}`);
-            });
+            await replaceSavedConversation(cacheDir, sessionKey, bound, workspaceRoot, mergedConfig);
         }
         trace(`conversation reset: reason=${resetReason} ` +
             `sessionKey=${sessionKey ?? "(none)"} ` +
             `previousId=${bound.previousId ?? "-"} → conversationId=${conversationId}`);
     }
     const lastUser = [...prompt].reverse().find((message) => message.role === "user");
-    const liveTurn = !isCompaction && !ephemeralRun && !resuming
-        && (!recovery || checkpointUnusable || unfinishedPriorRun)
-        ? liveUserTurn(prompt) : undefined;
-    let userText = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun
+    const computesLiveTurn = !isCompaction && !ephemeralRun && !resuming
+        && (!recovery || checkpointUnusable || unfinishedPriorRun);
+    // A turn on a checkpoint this provider summarized for the host: the host's
+    // copy of that summary is a user message here, and Cursor holds it.
+    const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
+        ? checkpointedSummary(sessionKey, conversationState) : undefined;
+    let omittedSummary = false;
+    const liveTurn = computesLiveTurn
+        ? liveUserTurn(prompt, answeredSummary ? {
+            omit: (text) => {
+                if (omittedSummary)
+                    return false;
+                omittedSummary = text.startsWith("<conversation-checkpoint>\n")
+                    && text.includes(`\n<summary>\n${answeredSummary}\n</summary>\n`)
+                    && text.endsWith("\n</conversation-checkpoint>");
+                return omittedSummary;
+            },
+        } : undefined)
+        : undefined;
+    // An import retry seeds the same transcript and keeps the acknowledgment as its action.
+    const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !checkpointUnusable && !unfinishedPriorRun;
+    let userText = continueInterruptedTurn
         ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
         : (liveTurn?.text || extractUserText(lastUser) || ".");
-    if (sessionKey && liveTurn && recovery?.kind !== "rebase") {
+    if (omittedSummary) {
+        trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`);
+    }
+    if (sessionKey && liveTurn && recovery?.kind !== "rebase"
+        && prompt.slice(liveTurn.start).some((message) => message.role === "user" && !hostTailNote(message))) {
         // A Run without a checkpoint seeds the host history, which already holds
         // the earlier request; only a checkpoint can be missing it.
         const rebuildFromHistory = !conversationState?.length;
@@ -1834,9 +2803,13 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
             });
         }
     }
-    else if (sessionKey && recovery?.kind === "rebase") {
+    else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
         dropLostRequest(sessionKey);
     }
+    // The turn held nothing but the summary copy. This text is the provider's
+    // own, never a request to carry over or to import as the user's.
+    if (omittedSummary && userText === ".")
+        userText = COMPACTION_CONTINUE_TEXT;
     // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder
     // (same <system_reminder> contract the CLI uses after flipping unifiedMode).
     const startedWithCheckpoint = !!conversationState;
@@ -1858,12 +2831,14 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
         && !cursorTools.some((tool) => tool.name === CURSOR_PLAN_STAGE_TOOL);
     // Mode reminders are chronological Mid-Conversation updates (V2), including on
     // checkpoint Turns — never folded into the frozen system baseline.
-    const history = extractPromptHistory(prompt, {
+    const seeds = historyImport ? new Map() : undefined;
+    let history = extractPromptHistory(prompt, {
         liveTurnStart: liveTurn?.start,
-        preserveTrailingUser: recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun,
+        preserveTrailingUser: continueInterruptedTurn,
         // A foreign-history rebase replays the other model's tool results too.
         toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase
             ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
+        seeds,
     });
     const userTurnHostNotes = prepareUserTurnHostNotes({
         sessionKey,
@@ -1873,6 +2848,7 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
         ephemeralRun,
         resuming,
         seedHistory: history,
+        ...(continueInterruptedTurn ? { seededStepNotes: liveTail(prompt).notes } : {}),
         liveTurnStart: liveTurn?.start,
     });
     const editGuidance = isCompaction || lifecycle || resuming
@@ -1909,8 +2885,8 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
     // message, which Cursor does not follow.
     let systemPrompt;
     let systemInstructions;
-    if (isCompaction || lifecycle) {
-        // Ephemeral summary/title Runs — do not initialize a sticky Context Epoch.
+    if (lifecycle) {
+        // Ephemeral title/helper Runs — do not initialize a sticky Context Epoch.
         systemPrompt = startedWithCheckpoint
             ? undefined
             : [baseSystemPrompt, interactionGuidance, ...oneShotReminders].filter(Boolean).join("\n\n");
@@ -1932,6 +2908,9 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
             workspaceRoot,
             oneShotReminders,
             recoveredBaseline: systemInstructionsRuleText(getFrozenRequestContext(conversationId) ?? {}),
+            // A compaction's history import carries the compaction call's prompt (OpenCode 2:
+            // the compaction agent's; a 1.x transcript: none), not the session agent's.
+            provisional: isCompaction,
         });
         systemPrompt = startedWithCheckpoint ? undefined : admitted.seedSystemPrompt;
         userText = appendMidConversationMessage(userText, admitted.midConversationMessage);
@@ -1948,22 +2927,15 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
         // the checkpoint snapshot so this turn's TurnEnded save does not drop it.
         const previousIdentity = sessionKey ? promptIdentityBySession.get(sessionKey) : undefined;
         frozenSystemPromptHash = admitted.epoch.baselineHash.trim() || previousIdentity?.systemPromptHash;
-        if (sessionKey) {
+        if (sessionKey && !isCompaction) {
             rememberPromptIdentity(sessionKey, {
                 hostAgent: hostAgent || previousIdentity?.hostAgent,
                 systemPromptHash: frozenSystemPromptHash,
             });
         }
     }
-    await loadAvailableModels();
-    // Resolve the region-specific Run stream origin once per process (memoized
-    // in agent-url.ts). Explicit agent host overrides skip GetServerConfig but
-    // still go through the Cursor agent-host allowlist.
-    const agentBaseUrl = resolveExplicitAgentBaseURL(options) ??
-        (await resolveAgentUrl(token, {
-            apiBaseURL: resolveApiBaseURL(options),
-            telemetryEnabled: resolveTelemetryEnabled(options),
-        }));
+    const availableModels = await loadAvailableModels(cacheDir);
+    const agentBaseUrl = await resolveRunAgentBaseUrl(token, options);
     // OpenCode merges model, agent, and selected-variant options before placing
     // them under providerOptions.cursor. Read only the plugin's dedicated nested
     // payload so unrelated options never become requested_model.parameters.
@@ -1973,7 +2945,7 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
         ? providerOptions.reasoningEffort
         : undefined;
     const hintMaxMode = !!(providerOptions?.maxMode ?? false);
-    const modelInfo = _availableModels?.find((m) => m.id === cursorModelId);
+    const modelInfo = availableModels?.find((m) => m.id === cursorModelId);
     // A Run without a checkpoint (new, reset, rebased or compacted conversation) sends every image.
     const heldImages = sessionKey && !ephemeralRun && conversationState
         ? heldHistoryImageHashes(sessionKey, conversationId, conversationState)
@@ -2006,15 +2978,34 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
         maxMode: hintMaxMode,
         model: modelInfo,
     });
-    if (foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase) {
-        assertForeignHistoryRebaseFits({
-            modelInfo,
-            cursorModelId,
-            maxMode,
-            parameters: parameterValues,
-            history,
-            systemPrompt,
-            userText,
+    if (!conversationState?.length) {
+        if (isCompaction) {
+            const trimmed = trimHistoryToMeasuredContext(cursorModelId, history, (systemPrompt?.length ?? 0) + userText.length);
+            if (historyImport.lostRequestMessages?.some((index) => {
+                const seed = seeds?.get(index);
+                return seed && !trimmed.includes(seed);
+            })) {
+                throw new CursorSummarizeError("Cursor compaction would discard an uncheckpointed request");
+            }
+            history = trimmed;
+        }
+        else {
+            assertMeasuredContextFits({ cursorModelId, history, systemPrompt, userText });
+        }
+    }
+    if (historyImport && seeds && !resuming) {
+        const imported = historyImport.conversations.get(conversationId);
+        if (historyImport.priorSteers.length) {
+            imported.answeredSteers = compactionSteerCopies(prompt.slice(0, historyImport.hostMessageCount), seeds, history, historyImport.priorSteers);
+        }
+        imported.answer = importedAnswer(prompt, seeds, history);
+        imported.seededText = seededUserText(history);
+        const retainedSeeds = new Set(history);
+        imported.seededShellNotices = prompt.slice(0, historyImport.hostMessageCount).flatMap((message, index) => {
+            const seed = seeds.get(index);
+            if (message.role !== "user" || !seed || !retainedSeeds.has(seed))
+                return [];
+            return (hostTailNote(message)?.notes ?? []).filter(isShellCompletionNote);
         });
     }
     // Freeze RequestContext per conversation_id (CLI parity). Rebuilding every
@@ -2100,9 +3091,9 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
         `conversationId=${conversationId} conversationGroupId=${conversationGroupId} ` +
         `params=${JSON.stringify(parameterValues ?? [])} ` +
         `maxMode=${maxMode} cursorMode=${cursorMode ?? "-"} systemPromptLen=${systemPrompt?.length ?? 0} ` +
-        `tools=${tools.length} incomingTools=${incomingTools.length} compaction=${isCompaction} ` +
+        `tools=${tools.length} incomingTools=${incomingTools.length} historyImport=${isCompaction} ` +
         `hooks=${hooksCtx ? hooksCtx.split("\n").length : 0} ` +
-        `availableModels=${_availableModels?.length ?? 0} userTextLen=${userText.length} ` +
+        `availableModels=${availableModels?.length ?? 0} userTextLen=${userText.length} ` +
         `images=${images.length} imageBytes=${images.reduce((total, image) => total + image.data.length, 0)} ` +
         `historyMsgs=${history.length} historyChars=${historyChars} ` +
         `checkpointLen=${conversationState?.length ?? 0} checkpointBlobCount=${checkpointGraph.count} ` +
@@ -2124,14 +3115,24 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
     // Cursor may send checkpoints while the opening upload waits for drain.
     // Capture the receipt boundary before opening, rather than after the wait.
     const requestAfterFrame = lastFrameArrival();
-    const stream = await openRunWithRequest(token, {
+    const requestedAt = startOptions?.requestedAt ?? Date.now();
+    const openRun = (bearer) => openRunWithRequest(bearer, {
         baseURL: agentBaseUrl, headers: options.headers,
     }, reqBytes, "initial Run request", {
         signal: callOptions.abortSignal,
         stoppedWithSessionId: lifecycle ? undefined : sessionKey,
-        requestedAt: startOptions?.requestedAt ?? Date.now(),
+        requestedAt,
+        preserveLostRequest: isCompaction,
+        verifiedConnection: isCompaction,
     });
-    userTurnHostNotes.sent();
+    const stream = await openRun(token).catch(async (error) => {
+        // Cursor refused the token while the request uploaded, so it acted on none of it.
+        if (!isRejectedCredentialError(error) || !credential.renewRejected())
+            throw error;
+        trace(`outbound Run: credential rejected while uploading err=${error.message} — renewing the token and sending the request again`);
+        token = await credential.token();
+        return openRun(token);
+    });
     if (!isCompaction && !lifecycle && !resuming)
         recordSessionEditsGuidance(conversationId, sessionEditsDenied);
     const historyImages = sessionKey && !ephemeralRun ? runHistoryImages(heldImages) : undefined;
@@ -2180,15 +3181,14 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
             createPlanInTurn: false,
             switchModeInTurn: false,
         },
-        openCodeSessionId: ephemeralRun ? undefined : sessionKey,
+        openCodeSessionId: ephemeralRun || isCompaction ? undefined : sessionKey,
         stoppedWithSessionId: lifecycle ? undefined : sessionKey,
-        userTurnHostNotes: userTurnHostNotes.carriedNotes,
         checkpointRebaseEligible: !ephemeralRun && !resuming && !recovery && !!conversationState,
         hostAgent,
         ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
         sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
         stableSystemPromptHash: frozenSystemPromptHash,
-        postCompactionRebase: isCompaction,
+        postCompactionRebase: false,
         toolCatalog: sessionKey ? snapshotToolCatalog(sessionKey) : structuredClone(tools),
         knownMcpServers,
         stream,
@@ -2227,6 +3227,7 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
         closeError: null,
         closed: false,
     };
+    userTurnHostNotes.sent(session);
     sessionManager.registerSession(session);
     attachSessionHeartbeat(session);
     const abortIfNeeded = (signal, stream) => {
@@ -2248,6 +3249,8 @@ async function startSession(modelId, token, callOptions, options, startOptions) 
             signal,
             stoppedWithSessionId: session.stoppedWithSessionId ?? session.openCodeSessionId,
             requestedAt: session.requestedAt ?? session.createdAt,
+            preserveLostRequest: isCompaction,
+            verifiedConnection: isCompaction,
         });
         abortIfNeeded(signal, next);
         session.heartbeatCancel?.();
@@ -2358,6 +3361,7 @@ export const FRESH_TURN_PENDING_CANCEL_REASON = "Host started a new user turn be
 async function persistTerminalCheckpoint(session) {
     if (!session.openCodeSessionId)
         return;
+    endTurnResults(session.openCodeSessionId, session.conversationId);
     await persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
         sessionKey: session.openCodeSessionId,
         conversationId: session.conversationId,
@@ -2366,7 +3370,7 @@ async function persistTerminalCheckpoint(session) {
         postCompactionRebase: session.postCompactionRebase,
         hostAgent: session.hostAgent,
         systemPromptHash: session.stableSystemPromptHash,
-        hostNote: encodePersistedHostNotes(undeliveredHostNotes(session.openCodeSessionId)),
+        ...sessionHostNotes(session.openCodeSessionId),
     }).catch((error) => {
         trace(`conversation persistence: terminal save failed sessionKey=${session.openCodeSessionId}: ${String(error)}`);
     });
@@ -2388,7 +3392,9 @@ export async function preparePriorSessionForFreshTurn(openCodeSessionId, opts) {
         trace(`fresh turn: prior session ${prior.sessionId} was cancelled for the host's stop`);
         return "none";
     }
+    const stepExecs = new Set(prior.pending.keys());
     const settledBridged = sessionManager.settleBridgedPending(prior);
+    const settledExecs = new Set([...stepExecs].filter((execId) => !prior.pending.has(execId)));
     if (settledBridged > 0) {
         trace(`fresh turn: settled ${settledBridged} bridged pending on prior session ${prior.sessionId} ` +
             `remainingPending=${prior.pending.size}`);
@@ -2407,17 +3413,27 @@ export async function preparePriorSessionForFreshTurn(openCodeSessionId, opts) {
     }
     if (prior.closed)
         return "none";
-    const historicalPending = (opts?.toolResults ?? []).filter((result) => result.sessionId === prior.sessionId && prior.pending.has(result.execId));
-    if (historicalPending.length > 0) {
-        trace(`fresh turn: delivering ${historicalPending.length} historical tool result(s) ` +
-            `for pending exec(s) on prior session ${prior.sessionId}`);
-        await deliverContinuationResults(prior, historicalPending, {
+    const historicalStep = (opts?.toolResults ?? []).filter((result) => result.sessionId === prior.sessionId
+        && (prior.pending.has(result.execId) || settledExecs.has(result.execId)));
+    const hasPendingResults = historicalStep.some((result) => prior.pending.has(result.execId));
+    if (hasPendingResults) {
+        trace(`fresh turn: delivering historical tool results on prior session ${prior.sessionId}`);
+        // Delivery picks the pending results and takes the notes from the whole
+        // step in host order, including results that needed no Cursor reply.
+        await deliverContinuationResults(prior, historicalStep, {
             hostAgent: opts?.hostAgent,
             sessionEditsDenied: opts?.sessionEditsDenied,
             sessionPermissionsUnavailable: opts?.sessionPermissionsUnavailable,
         });
         if (prior.closed)
             return "settled-only";
+    }
+    else if (openCodeSessionId && settledBridged > 0) {
+        // All of this step's replies were settled locally. Its notes still have
+        // to survive the drain and a summary that replaces the host transcript.
+        const notes = filterHostBackgroundResultNotes(openCodeSessionId, collectHostNoteBodies(historicalStep.flatMap((result) => result.notes ?? [])));
+        if (notes.length)
+            appendUndeliveredHostNotes(openCodeSessionId, [{ notes, order: nextHostNoteOrder++ }]);
     }
     // A real new user turn abandons the prior review. A historical writer
     // result can queue that review here without opening another host call;
@@ -2434,6 +3450,7 @@ export async function preparePriorSessionForFreshTurn(openCodeSessionId, opts) {
         if (!written)
             return "settled-only";
         invalidateResumeCheckpoint(prior, beforeReply, true);
+        markCheckpointMissingToolResults(prior, true);
         const unacknowledged = prior.unacknowledgedHostResults ??= [];
         unacknowledged.push({ callId: queuedPlan.createPlanToolCallId, afterFrame: beforeReply });
         prior.queuedCreatePlanAction = undefined;
@@ -2442,7 +3459,7 @@ export async function preparePriorSessionForFreshTurn(openCodeSessionId, opts) {
             clearPlanOperation(prior.openCodeSessionId, queuedPlan.receiptHostCallId);
         await persistPlanOperations(prior);
     }
-    const cancelled = await cancelPendingExecsForFreshTurn(prior);
+    const cancelled = await cancelPendingExecsForFreshTurn(prior, opts?.cancelReason ?? FRESH_TURN_PENDING_CANCEL_REASON);
     if (cancelled > 0) {
         trace(`fresh turn: cancelled ${cancelled} pending exec(s) on prior session ${prior.sessionId} ` +
             `remainingPending=${prior.pending.size}`);
@@ -2461,7 +3478,7 @@ export async function preparePriorSessionForFreshTurn(openCodeSessionId, opts) {
     let outcome = await drainSessionUntilTurnEnded(prior, {
         timeoutMs: opts?.timeoutMs ?? FRESH_TURN_DRAIN_TIMEOUT_MS,
     });
-    if (outcome === "busy" && (historicalPending.length > 0 || cancelled > 0)) {
+    if (outcome === "busy" && (hasPendingResults || cancelled > 0)) {
         // The host ended that turn (rejection, interruption, or an abandoned
         // call) before its next model call; OpenCode 1.x and a restarted host do
         // not say which. Cursor started a follow-up nobody will read. Cancel it
@@ -2485,7 +3502,7 @@ export async function preparePriorSessionForFreshTurn(openCodeSessionId, opts) {
  *
  * @returns number of pendings successfully cancelled
  */
-export async function cancelPendingExecsForFreshTurn(session) {
+export async function cancelPendingExecsForFreshTurn(session, reason = FRESH_TURN_PENDING_CANCEL_REASON) {
     if (session.closed || session.pending.size === 0)
         return 0;
     const synthetic = [];
@@ -2505,8 +3522,8 @@ export async function cancelPendingExecsForFreshTurn(session) {
             sessionId: session.sessionId,
             execId,
             toolName: pending.toolName ?? "unknown",
-            output: FRESH_TURN_PENDING_CANCEL_REASON,
-            error: FRESH_TURN_PENDING_CANCEL_REASON,
+            output: reason,
+            error: reason,
         });
     }
     if (synthetic.length === 0)
@@ -2540,8 +3557,22 @@ function applyExecControl(session, control, where) {
         `${marked ? "— no result will be written for it" : "— not an exec the host still owes"}`);
 }
 const ASM_EXEC_SERVER_CONTROL_FIELD = 5;
-/** A frame the held reader may take: a server heartbeat, a KV request or exec control, and nothing else. */
-function heldControlFrame(frame) {
+const observedHeldShellWaits = new WeakSet();
+function applyShellWaitLifecycle(session, life) {
+    if (!life || !session.openCodeSessionId)
+        return;
+    if (life.kind === "started" && life.waitArgs) {
+        const shellId = shellIdFromWaitArgs(life.waitArgs);
+        if (shellId !== undefined)
+            rememberAwaitShell(session.openCodeSessionId, shellId, life.callId, session.sessionId);
+    }
+    else if (life.kind === "completed") {
+        const finalShellId = life.finalWaitArgs ? shellIdFromWaitArgs(life.finalWaitArgs) : undefined;
+        releaseAwaitShellCall(session.sessionId, life.callId, finalShellId);
+    }
+}
+/** Held control frames and lifecycle frames that must also reach the pump in order. */
+function heldControlFrame(frame, observeToolLifecycle = false) {
     if (frame.flags & 0x02)
         return undefined;
     let payload;
@@ -2560,9 +3591,12 @@ function heldControlFrame(frame) {
         const heartbeat = update?.length === 1
             && update[0].fn === INTERACTION_UPDATE_HEARTBEAT_FIELD
             && update[0].wt === 2;
-        return heartbeat ? { kind: "heartbeat" } : undefined;
+        if (heartbeat)
+            return { kind: "heartbeat" };
+        if (!observeToolLifecycle || !update?.some(({ fn }) => fn === 2 || fn === 3))
+            return undefined;
     }
-    if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD)
+    else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD)
         return undefined;
     let asm;
     try {
@@ -2570,6 +3604,11 @@ function heldControlFrame(frame) {
     }
     catch {
         return undefined;
+    }
+    const interactionUpdate = asm.interaction_update;
+    if (interactionUpdate) {
+        const lifecycle = analyzeReplayFrame(payload, { interactionUpdate }).toolLifecycle;
+        return lifecycle ? { kind: "tool-lifecycle", lifecycle } : undefined;
     }
     const kv = asm.kv_server_message;
     if (kv)
@@ -2657,7 +3696,7 @@ async function readHeldFrames(session, frames) {
         session.pendingFrameRead = undefined;
         sessionManager.recordSemanticProgress(session);
         const frame = result.value;
-        const held = heldControlFrame(frame);
+        const held = heldControlFrame(frame, true);
         const kvReply = held?.kind === "kv" ? handleKvServerMessage(held.kv, session) : undefined;
         if (held?.kind === "heartbeat")
             continue;
@@ -2684,6 +3723,12 @@ async function readHeldFrames(session, frames) {
                 trace(`held Run: Cursor aborted every exec it was waiting on sessionId=${session.sessionId}`);
             }
             continue;
+        }
+        // Completion polling must see outstanding waits even while the pump is
+        // parked. The pump still receives these frames for display and replay.
+        if (held?.kind === "tool-lifecycle") {
+            applyShellWaitLifecycle(session, held.lifecycle);
+            observedHeldShellWaits.add(frame);
         }
         // Everything else, a KV request this client cannot answer included (the
         // pump fails the Run on it), waits for the next pump in order.
@@ -2786,6 +3831,8 @@ export function cancelRunForHostInterrupt(session, reason, opts) {
 }
 async function cancelRun(session, reason, opts) {
     session.hostInterrupted = reason;
+    if (session.openCodeSessionId)
+        discardQueuedShellNotes(session.openCodeSessionId);
     forgetRetryBudget(session.openCodeSessionId);
     dropLostRequest(session.openCodeSessionId);
     // Stopped while its turn end was being saved, the host may have kept only part of the step.
@@ -2886,11 +3933,41 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
             hostInterrupts.delete(id);
     }
     forgetRetryBudget(openCodeSessionId);
+    discardQueuedShellNotes(openCodeSessionId);
     hostInterrupts.set(openCodeSessionId, { at, reason });
     for (const session of sessionManager.openSessionsStoppedWith(openCodeSessionId)) {
         if (requestedBefore(session, at))
             cancelForHostInterrupt(session, reason);
     }
+});
+/** This module copy's id among the copies OpenCode evaluated (`run-handoff.ts`). */
+const MODULE_COPY_ID = crypto.randomUUID();
+// Another copy compacts this session: hand it the conversation. Save each idle
+// Run, as a compaction does to a held turn it cannot end, and close it.
+onRunHandoff(MODULE_COPY_ID, async (openCodeSessionId) => {
+    const open = () => sessionManager.openSessionsStoppedWith(openCodeSessionId)
+        .filter((session) => session.openCodeSessionId === openCodeSessionId);
+    const busy = () => open().some((session) => sessionManager.isActivelyPumping(session));
+    if (busy())
+        return { released: 0, busy: true, unfinished: false };
+    let released = 0;
+    let unfinished = false;
+    for (const session of open()) {
+        const missing = !!session.checkpointMissingToolResults;
+        const waiting = session.pending.size > 0;
+        if (waiting)
+            markCheckpointMissingToolResults(session, true);
+        await persistRunInProgress(session, "hand-off");
+        if (sessionManager.isActivelyPumping(session)) {
+            markCheckpointMissingToolResults(session, missing);
+            return { released, busy: true, unfinished };
+        }
+        unfinished ||= waiting;
+        trace(`run hand-off: released Run ${session.sessionId} sessionKey=${openCodeSessionId} pending=${session.pending.size}`);
+        sessionManager.close(session, "superseded-by-new-run");
+        released++;
+    }
+    return { released, busy: busy(), unfinished };
 });
 async function waitUntilNotPumping(session, opts) {
     if (!sessionManager.isActivelyPumping(session))
@@ -3015,11 +4092,11 @@ export async function drainSessionUntilTurnEnded(session, opts) {
                     if (session.cacheDiagnostics)
                         session.cacheDiagnostics.checkpointUpdates++;
                     const observation = checkpointObservation(session, frame);
+                    recordCheckpointedHostNotes(session, bytes);
                     setCheckpoint(session.conversationId, bytes, observation);
                     noteCheckpoint(session.openCodeSessionId, bytes);
                     acceptResumeCheckpoint(session, bytes, frame);
                     markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId);
-                    forgetCheckpointedHostNotes(session);
                     noteRunImageCheckpoint(session, bytes, frame);
                     const rawTokenDetails = decodeConversationTokenDetails(bytes);
                     if (observation.bypass && rawTokenDetails)
@@ -3045,21 +4122,7 @@ export async function drainSessionUntilTurnEnded(session, opts) {
                 keepUndeliveredHostNotes(session);
                 settleEarlySteers(session.openCodeSessionId, session.sessionId);
                 confirmRunImagesAtTurnEnd(session);
-                if (session.openCodeSessionId) {
-                    await persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
-                        sessionKey: session.openCodeSessionId,
-                        conversationId: session.conversationId,
-                        requestContext: session.requestContext,
-                        toolCatalog: session.toolCatalog ?? [],
-                        postCompactionRebase: session.postCompactionRebase,
-                        hostAgent: session.hostAgent,
-                        systemPromptHash: session.stableSystemPromptHash,
-                        hostNote: encodePersistedHostNotes(undeliveredHostNotes(session.openCodeSessionId)),
-                    }).catch((error) => {
-                        trace(`fresh turn drain: TurnEnded save failed ` +
-                            `sessionKey=${session.openCodeSessionId}: ${String(error)}`);
-                    });
-                }
+                await persistTerminalCheckpoint(session);
                 // Record TurnEnded cache counters on diagnostics for the abandoned Run
                 // even though no OpenCode stream consumer will see this finish.
                 const turnEnded = iu.turn_ended;
@@ -3333,7 +4396,8 @@ delivery = {}) {
         `${pendingResults.length} pending for sessionId=${session.sessionId} ` +
         `pending={${[...session.pending.keys()].join(",")}}`);
     // Host notes that trailed this step: injected once, after its results.
-    const stepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []));
+    const rawStepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []));
+    const stepNotes = [];
     const approvedModeUpdates = [];
     let deliveredResults = 0;
     for (const original of pendingResults) {
@@ -3661,6 +4725,10 @@ delivery = {}) {
             return undefined;
         }
         deliveredResults++;
+        const planWrite = pending.resultField === CREATE_PLAN_RESULT_FIELD && pending.resultMetadata?.createPlanPhase === "write";
+        if (planWrite && reviewResult.error === undefined && !reviewResult.interrupted && !reviewResult.refusal) {
+            session.planSaved = true;
+        }
         if (noteExecResult(session.stepOrder, r.execId, r.refusal || r.interrupted ? "refused" : "done")) {
             trace(`step-order: result execId=${r.execId} refused=${!!(r.refusal || r.interrupted)} held=${session.stepOrder?.held.length ?? 0}`);
         }
@@ -3676,6 +4744,8 @@ delivery = {}) {
             invalidateResumeCheckpoint(session, beforeResultWrite, true);
             // A display-only mirror sends nothing to Cursor: its server completion
             // already arrived before the host call. Only a real reply needs an ack.
+            if (outcome.framesWritten > 0 || replyDeferred)
+                markCheckpointMissingToolResults(session, true);
             if (outcome.framesWritten > 0) {
                 const exec = session.replaySafety?.execs?.find(exec => exec.sessionId === session.sessionId && exec.id === r.execId);
                 const metadata = pending.resultMetadata;
@@ -3705,7 +4775,7 @@ delivery = {}) {
             session.planReviewDeclined = true;
             trace("create_plan: execution not approved; ending the owning turn");
         }
-        else if (deliveredCreatePlan && !deliveredCreatePlan.approved) {
+        else if (deliveredCreatePlan && !deliveredCreatePlan.approved && !planWrite) {
             trace("create_plan: freeform refine; continuing the owning turn in plan mode");
         }
         if (deliveredCreatePlan?.approved) {
@@ -3749,6 +4819,18 @@ delivery = {}) {
         trace(`recovery: host-result-delivered hostSessionId=${session.openCodeSessionId} sessionId=${session.sessionId} execId=${r.execId}`);
         trace(`continuation: wrote ${resultKind} execId=${r.execId} field=${pending.resultField} ` +
             `frames=${outcome.framesWritten} outLen=${r.output.length}`);
+    }
+    // Native 2.x background-result notices are filtered for #150 one-report rules only once this step's results
+    // reached the Run: a delivery that stopped early leaves them unreported for the retry.
+    if (deliveredResults > 0) {
+        stepNotes.unshift(...(session.openCodeSessionId
+            ? filterHostBackgroundResultNotes(session.openCodeSessionId, rawStepNotes)
+            : rawStepNotes));
+    }
+    if (deliveredResults > 0 && stepNotes.length > 0) {
+        const noteHashes = session.continuationNoteHashes ??= new Set();
+        for (const note of stepNotes)
+            noteHashes.add(hostNoteHash(note));
     }
     // A declined review ends this turn. Do not inject another instruction that
     // could cause Cursor to start a subsequent step before its cancellation;
@@ -3847,9 +4929,9 @@ async function injectHostNotes(session, notes, order = nextHostNoteOrder++) {
         return false;
     }
 }
-function trackHostNoteInjection(sessionKey, injectionId, notes, session, order) {
+function trackHostNoteInjection(sessionKey, injectionId, notes, session, order, delivered = false) {
     const entries = hostNoteInjectionsBySession.get(sessionKey) ?? new Map();
-    entries.set(injectionId, { notes, session, order });
+    entries.set(injectionId, { notes, session, order, delivered });
     hostNoteInjectionsBySession.delete(sessionKey);
     hostNoteInjectionsBySession.set(sessionKey, entries);
     while (hostNoteInjectionsBySession.size > MAX_TURN_STATE_SESSIONS) {
@@ -3865,7 +4947,7 @@ function trackHostNoteInjection(sessionKey, injectionId, notes, session, order) 
  * the notes to the turn; `queued` waits; `queued_for_next_turn`, `cancelled`
  * and `rejected` keep them for the session's next user turn.
  * A delivered note stays tracked until the Run stores a checkpoint after the
- * ack (`forgetCheckpointedHostNotes`): the checkpoint stored before it lacks
+ * ack (`recordCheckpointedHostNotes`): the checkpoint stored before it lacks
  * the note, and while the Run waits on a host tool the next one sits unread in
  * `heldFrames`, so a restart saves the note with the deferred ones (#153).
  * Returns true when Cursor delivered an early steer: the model answers it next.
@@ -3896,20 +4978,58 @@ function applyContextInjectionState(session, value) {
     trace(`continuation: host note injection ${kind}; kept for the next user turn sessionKey=${sessionKey}`);
     return false;
 }
-/** A checkpoint `session` stored after a delivery ack holds that note. */
-function forgetCheckpointedHostNotes(session) {
+/**
+ * `checkpoint`, about to be stored, holds the notes `session` delivered before
+ * it, unless it only repeats the stored one.
+ */
+function recordCheckpointedHostNotes(session, checkpoint) {
     const sessionKey = session.openCodeSessionId;
     const entries = sessionKey ? hostNoteInjectionsBySession.get(sessionKey) : undefined;
     if (!sessionKey || !entries)
         return;
+    const stored = getCheckpoint(session.conversationId);
+    if (stored && Buffer.compare(stored, checkpoint) === 0)
+        return;
+    const held = [];
     for (const [injectionId, entry] of entries) {
         if (entry.session !== session || !entry.delivered)
             continue;
         entries.delete(injectionId);
-        trace(`continuation: delivered host note injection checkpointed id=${injectionId}`);
+        held.push({ notes: entry.notes, order: entry.order });
+        acknowledgeClassicShellNotes(sessionKey, entry.notes);
+        trace(`continuation: delivered host notes checkpointed id=${injectionId}`);
     }
     if (entries.size === 0)
         hostNoteInjectionsBySession.delete(sessionKey);
+    if (held.length > 0) {
+        rememberCheckpointHostNotes(sessionKey, [...(checkpointHostNotesBySession.get(sessionKey) ?? []), ...held]);
+    }
+}
+/**
+ * Keep the newest notes, and of a repeated note its latest place, so an older
+ * state never follows a newer one. The provider states the session's edit rule
+ * itself on each turn that needs it; an old statement must not come back.
+ * Under the 64K cap, prefer instruction notes over background completion notices.
+ */
+function rememberCheckpointHostNotes(sessionKey, batches) {
+    const notes = [...batches].sort((a, b) => a.order - b.order)
+        .flatMap(({ notes, order }) => notes.map((note) => ({ note, order })));
+    const seen = new Set();
+    const kept = [];
+    let chars = 0;
+    for (const { note, order } of notes.reverse()) {
+        if (seen.has(note) || isSessionEditsReminder(note) || isBackgroundCompletionNote(note))
+            continue;
+        chars += note.length;
+        if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS)
+            break;
+        seen.add(note);
+        kept.unshift({ notes: [note], order });
+    }
+    if (kept.length > 0)
+        rememberBounded(checkpointHostNotesBySession, sessionKey, kept);
+    else
+        checkpointHostNotesBySession.delete(sessionKey);
 }
 /**
  * Return unacknowledged injections to the next-user-turn store: those of
@@ -3946,20 +5066,52 @@ function takeHostNoteInjections(owner) {
         hostNoteInjectionsBySession.delete(sessionKey);
     return notes.sort((a, b) => a.order - b.order);
 }
-/** Notes the interrupted Run's own request delivered, older than the deferred ones. */
-export function restoreInterruptedRunHostNotes(sessionKey, persisted, deferred) {
+/** Notes the saved checkpoint holds, older than the deferred ones. */
+export function restoreCheckpointHostNotes(sessionKey, persisted, deferred) {
     const later = new Set(decodePersistedHostNotes(deferred));
     const notes = decodePersistedHostNotes(persisted).filter((note) => !later.has(note));
-    interruptedRunHostNotesBySession.delete(sessionKey);
-    if (notes.length === 0)
+    rememberCheckpointHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }]);
+}
+/**
+ * Without the checkpoint that held them, instruction notes wait with the
+ * deferred ones every snapshot saves. Completion notices a checkpoint already
+ * held are not sent again (#150 / #238): a second report breaks one-per-shell.
+ */
+function deferCheckpointHostNotes(sessionKey) {
+    const held = checkpointHostNotesBySession.get(sessionKey);
+    if (!held)
         return;
-    interruptedRunHostNotesBySession.set(sessionKey, { notes, order: nextHostNoteOrder++ });
-    while (interruptedRunHostNotesBySession.size > MAX_TURN_STATE_SESSIONS) {
-        const oldest = interruptedRunHostNotesBySession.keys().next().value;
-        if (!oldest)
-            break;
-        interruptedRunHostNotesBySession.delete(oldest);
-    }
+    checkpointHostNotesBySession.delete(sessionKey);
+    const waiting = new Set(undeliveredHostNotes(sessionKey));
+    appendUndeliveredHostNotes(sessionKey, held.flatMap((batch) => {
+        const notes = batch.notes.filter((note) => !isBackgroundCompletionNote(note) && !waiting.has(note));
+        return notes.length > 0 ? [{ ...batch, notes }] : [];
+    }));
+}
+/**
+ * A history import replaced the checkpoint that held the session's notes. Its
+ * own checkpoint holds every note its seed carries, deferred ones included; the
+ * others wait for the next user turn.
+ */
+function moveHostNotesToImport(sessionKey, seededText) {
+    deferCheckpointHostNotes(sessionKey);
+    const pick = (seeded) => (undeliveredHostNotesBySession.get(sessionKey) ?? []).flatMap((batch) => {
+        const notes = batch.notes.filter((note) => seededText.includes(note.trim()) === seeded);
+        return notes.length > 0 ? [{ ...batch, notes }] : [];
+    });
+    const seeded = pick(true);
+    const missing = pick(false);
+    if (seeded.length === 0)
+        return;
+    rememberCheckpointHostNotes(sessionKey, seeded);
+    if (missing.length > 0)
+        rememberUndeliveredHostNotes(sessionKey, missing);
+    else
+        undeliveredHostNotesBySession.delete(sessionKey);
+}
+/** The user-role text of a seed, in which a note may sit inside a larger entry. */
+function seededUserText(history) {
+    return history.filter((message) => message.role === "user").map((message) => message.content).join("\n\n");
 }
 /** Notes the restart snapshot kept for this session's next user turn. */
 export function restorePersistedHostNotes(sessionKey, persisted) {
@@ -3971,7 +5123,8 @@ export function restorePersistedHostNotes(sessionKey, persisted) {
  * Host notes a new Run's user turn carries, as `<system_reminder>` blocks:
  * notes no earlier Run delivered, then notes OpenCode placed before this user
  * message (they exist only in host history, which a checkpointed Run does not
- * resend). Call `sent()` once the Run request is written.
+ * resend). Call `sent()` with the Run once its request is written: the Run then
+ * owns the carried notes until its checkpoint holds them.
  */
 export function prepareUserTurnHostNotes(input) {
     const { sessionKey, startedWithCheckpoint, isCompaction, ephemeralRun, resuming } = input;
@@ -3979,17 +5132,11 @@ export function prepareUserTurnHostNotes(input) {
     // longer be delivered there; a still-open Run keeps its own.
     if (sessionKey && !isCompaction && !ephemeralRun)
         releaseHostNoteInjections(sessionKey, "run-closed");
-    const interrupted = sessionKey && !ephemeralRun ? interruptedRunHostNotesBySession.get(sessionKey) : undefined;
-    const checkpointedNotes = interrupted && !isCompaction && (startedWithCheckpoint || resuming) ? [interrupted] : [];
-    if (interrupted) {
-        // A Run on the interrupted Run's checkpoint already holds them. A
-        // compaction does not deliver them, but the main Run after it rebases from
-        // the summary, so they wait with the deferred notes every snapshot saves.
-        if (checkpointedNotes.length === 0) {
-            interruptedRunHostNotesBySession.delete(sessionKey);
-            appendUndeliveredHostNotes(sessionKey, [interrupted]);
-        }
-    }
+    // A Run on the checkpoint already holds its notes. A compaction's history
+    // import leaves that checkpoint in place until it replaces the conversation,
+    // so only its adoption moves them.
+    if (sessionKey && !ephemeralRun && !isCompaction && !startedWithCheckpoint && !resuming)
+        deferCheckpointHostNotes(sessionKey);
     // An interrupted-turn resume carries no user message; notes wait for the next one.
     const undelivered = isCompaction || ephemeralRun || resuming || !sessionKey
         ? undefined
@@ -3999,54 +5146,78 @@ export function prepareUserTurnHostNotes(input) {
     // text really reaches Cursor in this Run's seed. The seed merges adjacent
     // user-role entries and carries tool observations as user text, so a note
     // can sit inside a larger entry: match its text, not whole entries.
-    const seededText = startedWithCheckpoint ? "" : (input.seedHistory ?? extractPromptHistory(input.prompt))
-        .filter((message) => message.role === "user")
-        .map((message) => message.content)
-        .join("\n\n");
-    const turnBoundary = !isCompaction && !ephemeralRun && !resuming
+    const seededText = startedWithCheckpoint ? "" : seededUserText(input.seedHistory ?? extractPromptHistory(input.prompt));
+    const turnBoundaryRaw = !isCompaction && !ephemeralRun && !resuming
         ? input.liveTurnStart !== undefined
-            ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).map((message) => hostTailNote(message)?.text))
+            ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).flatMap((message) => hostTailNote(message)?.notes ?? []))
             : startedWithCheckpoint ? hostNotesBeforeUserTurn(input.prompt) : []
         : [];
-    const deferred = undelivered?.flatMap((batch) => batch.notes)
-        .filter((note) => !seededText.includes(note.trim()) && !turnBoundary.some((text) => text.includes(note.trim()))) ?? [];
+    const turnBoundary = sessionKey
+        ? filterHostBackgroundResultNotes(sessionKey, turnBoundaryRaw)
+        : turnBoundaryRaw;
+    // The filter reports a completion once, so the host's copy is left out of a
+    // retry. Until the Run's request is written, it waits with the deferred notes.
+    const completions = turnBoundary.filter(isShellCompletionNote);
+    const unsent = sessionKey && completions.length > 0 ? [{ notes: completions, order: nextHostNoteOrder++ }] : [];
+    if (sessionKey)
+        appendUndeliveredHostNotes(sessionKey, unsent);
+    // The host still holds a failed turn's notes before this message.
+    const waiting = (undelivered ?? []).flatMap((batch) => {
+        const notes = batch.notes.filter((note) => !turnBoundary.some((text) => text.includes(note.trim())));
+        return notes.length > 0 ? [{ ...batch, notes }] : [];
+    });
+    const deferred = waiting.flatMap((batch) => batch.notes).filter((note) => !seededText.includes(note.trim()));
     if (turnBoundary.length > 0) {
         trace(`fresh turn: ${turnBoundary.length} host note(s) before the user message ride with it`);
     }
+    const carriedNotes = [
+        ...waiting,
+        ...(turnBoundary.length ? [{ notes: turnBoundary, order: nextHostNoteOrder++ }] : []),
+    ];
     return {
-        carriedNotes: [
-            // Its checkpoint holds these notes, but a later recovery may have to
-            // rebuild without that checkpoint. Transfer their ownership to the Run.
-            ...checkpointedNotes,
-            ...(undelivered ?? []),
-            ...(turnBoundary.length ? [{ notes: turnBoundary, order: nextHostNoteOrder++ }] : []),
-        ],
+        carriedNotes,
         reminders: [
             ...wrapHostNotesForCursor(deferred),
             ...wrapHostNotesForCursor(turnBoundary),
         ],
-        sent: () => {
-            if (sessionKey && interruptedRunHostNotesBySession.get(sessionKey) === interrupted) {
-                interruptedRunHostNotesBySession.delete(sessionKey);
+        sent: (run) => {
+            if (sessionKey) {
+                for (const { notes, order } of carriedNotes)
+                    trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, order, true);
+                const seeded = input.seededStepNotes?.filter((note) => isShellCompletionNote(note) && seededText.includes(note.trim())
+                    && !carriedNotes.some((batch) => batch.notes.includes(note)));
+                if (seeded?.length) {
+                    // A rebuilt request can deliver the notice in its seed rather than
+                    // injecting it. Only report it once that request reached the Run.
+                    const notes = filterHostBackgroundResultNotes(sessionKey, seeded);
+                    if (notes.length)
+                        trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, nextHostNoteOrder++, true);
+                }
             }
-            if (sessionKey && undelivered?.length) {
-                forgetUndeliveredHostNotes(sessionKey, undelivered, startedWithCheckpoint ? "user-turn" : "seed-history");
+            const sentNotes = [...(undelivered ?? []), ...unsent];
+            if (sessionKey && sentNotes.length > 0) {
+                forgetUndeliveredHostNotes(sessionKey, sentNotes, startedWithCheckpoint ? "user-turn" : "seed-history");
             }
         },
     };
 }
 /**
- * An in-progress save's notes. Only those the Run's own request delivered are
- * known to be in its checkpoint; an injection not yet in a stored checkpoint,
- * acknowledged or not, may not be, so it is deferred like one released from a
- * closed Run.
+ * An in-progress save's notes. One not yet in a stored checkpoint, acknowledged
+ * or not, is deferred like one released from a closed Run.
  */
 function heldRunHostNotes(session, sessionKey) {
     const injected = [...(hostNoteInjectionsBySession.get(sessionKey)?.values() ?? [])].filter((entry) => entry.session === session);
     const deferred = [...(undeliveredHostNotesBySession.get(sessionKey) ?? []), ...injected].sort((a, b) => a.order - b.order);
     return {
+        ...sessionHostNotes(sessionKey),
         hostNote: encodePersistedHostNotes(deferred.flatMap((batch) => batch.notes)),
-        runHostNote: encodePersistedHostNotes((session.userTurnHostNotes ?? []).flatMap((batch) => batch.notes)),
+    };
+}
+/** The notes a save between Runs keeps. */
+function sessionHostNotes(sessionKey) {
+    return {
+        hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+        runHostNote: encodePersistedHostNotes((checkpointHostNotesBySession.get(sessionKey) ?? []).flatMap((batch) => batch.notes)),
     };
 }
 function undeliveredHostNotes(sessionKey) {
@@ -4062,6 +5233,37 @@ function appendUndeliveredHostNotes(sessionKey, notes) {
 }
 function collectHostNoteBodies(notes) {
     return notes.filter((note) => typeof note === "string" && note.length > 0);
+}
+function hostNoteHash(note) {
+    return createHash("sha256").update(note).digest("hex");
+}
+function discardQueuedShellNotes(sessionKey) {
+    dropQueuedShellCompletions(sessionKey);
+    const batches = undeliveredHostNotesBySession.get(sessionKey);
+    if (batches) {
+        const waiting = batches.flatMap((batch) => {
+            acknowledgeClassicShellNotes(sessionKey, batch.notes);
+            const notes = batch.notes.filter((note) => !isShellCompletionNote(note));
+            return notes.length ? [{ ...batch, notes }] : [];
+        });
+        if (waiting.length)
+            rememberUndeliveredHostNotes(sessionKey, waiting);
+        else
+            undeliveredHostNotesBySession.delete(sessionKey);
+    }
+    const inFlight = hostNoteInjectionsBySession.get(sessionKey);
+    if (!inFlight)
+        return;
+    for (const [id, batch] of inFlight) {
+        if (batch.delivered)
+            continue;
+        acknowledgeClassicShellNotes(sessionKey, batch.notes);
+        batch.notes = batch.notes.filter((note) => !isShellCompletionNote(note));
+        if (batch.notes.length === 0)
+            inFlight.delete(id);
+    }
+    if (inFlight.size === 0)
+        hostNoteInjectionsBySession.delete(sessionKey);
 }
 /** At turn_ended, keep this Run's unacknowledged host notes for the next user turn. */
 function keepUndeliveredHostNotes(session) {
@@ -4153,9 +5355,80 @@ function trailingUserTexts(prompt) {
     }
     return { start, texts, nonText, notes };
 }
-/** The same host history boundary must scope both answered copies and already-promoted receipts. */
-function steerHostTurn(prompt, start) {
-    return createHash("sha256").update(JSON.stringify(prompt[start - 1])).digest("hex");
+/**
+ * The same host history boundary must scope both answered copies and already-promoted receipts.
+ * OpenCode 2 lowers one message differently for a model request and for its compaction hook (tool
+ * outputs, part metadata), so only its role, text and tool call ids identify it.
+ */
+export function steerHostTurn(prompt, start) {
+    const message = prompt[start - 1];
+    const content = typeof message?.content === "string" ? [message.content] : message?.content.flatMap((part) => part.type === "tool-call" || part.type === "tool-result" ? [part.toolCallId]
+        : part.type === "text" && part.text ? [part.text] : []);
+    return createHash("sha256").update(JSON.stringify([message?.role, content])).digest("hex");
+}
+/**
+ * The latest assistant step, if the import seeded it after trimming: its text,
+ * or the results of every call when it is tool calls alone. Future host calls
+ * still see this step in the transcript and must not read it as another model's.
+ */
+function importedAnswer(prompt, seeds, history) {
+    const index = prompt.map((message) => message.role).lastIndexOf("assistant");
+    const step = prompt[index];
+    if (step?.role !== "assistant")
+        return undefined;
+    const kept = (at) => {
+        const seed = seeds.get(at);
+        return !!seed && history.includes(seed);
+    };
+    const results = new Set(prompt.flatMap((message, at) => at > index && message.role === "tool" && kept(at)
+        ? message.content.flatMap((part) => part.type === "tool-result" ? [part.toolCallId] : []) : []));
+    const calls = step.content.flatMap((part) => part.type === "tool-call" ? [part.toolCallId] : []);
+    const toolCallIds = calls.filter((id) => results.has(id));
+    const text = extractAssistantHistoryText(step);
+    const seeded = text ? kept(index) : calls.length > 0 && toolCallIds.length === calls.length;
+    return seeded ? { text, toolCallIds } : undefined;
+}
+function compactionSteerCopies(prompt, seeds, history, receipts) {
+    const kept = new Set(history);
+    const copies = [];
+    const tail = trailingUserTexts(prompt);
+    const tailStart = tail && ["assistant", "tool"].includes(prompt[tail.start - 1]?.role) ? tail.start : prompt.length;
+    let start = 0;
+    let hostTurn = "";
+    for (const [index, message] of prompt.entries()) {
+        if (message.role !== "user" && message.role !== "system") {
+            start = index + 1;
+            hostTurn = "";
+        }
+        const seed = seeds.get(index);
+        if (message.role !== "user" || !seed)
+            continue;
+        if (start > 0)
+            hostTurn ||= steerHostTurn(prompt, start);
+        copies.push({ text: extractUserText(message), hostTurn, trailing: index >= tailStart, kept: kept.has(seed) });
+    }
+    const promoted = receipts.filter((steer) => steer.promoted && !steer.answered);
+    // Matching text alone cannot identify a host copy that has yet to arrive.
+    const answered = receipts.filter((steer) => steer.answered && steer.hostTurn);
+    const covered = new Set();
+    for (const steer of [...promoted, ...answered]) {
+        const matching = copies.filter((copy) => (!steer.answered || copy.trailing) && carriesSteer(copy.text, steer.text));
+        const copy = steer.hostTurn
+            ? matching.find((candidate) => candidate.hostTurn === steer.hostTurn)
+                // A receipt saved by an older version has another boundary hash.
+                ?? (!steer.answered && matching.length === 1 ? matching[0] : undefined)
+            : matching[0];
+        if (copy)
+            copies.splice(copies.indexOf(copy), 1);
+        if (steer.answered) {
+            if (copy?.kept)
+                covered.add(steer);
+        }
+        else if (!copy?.kept) {
+            throw new CursorSummarizeError("Cursor compaction would discard a promoted steer");
+        }
+    }
+    return covered;
 }
 /** What the Run that answered a session's early steers needs to save the session's snapshot. */
 const steerAnsweringRuns = new Map();
@@ -4208,13 +5481,45 @@ async function leaveOutAnsweredEarlySteers(prompt, sessionKey) {
     }
     const run = steerAnsweringRuns.get(sessionKey);
     // Host notes in this step reach Cursor with the next user turn instead.
-    const noteTexts = collectHostNoteBodies(notes.map((note) => note?.text));
+    const noteTexts = filterHostBackgroundResultNotes(sessionKey, collectHostNoteBodies(notes.flatMap((note) => note?.notes ?? [])));
     if (firstCopy && noteTexts.length > 0) {
         appendUndeliveredHostNotes(sessionKey, [{ notes: noteTexts, order: nextHostNoteOrder++ }]);
     }
     if (run)
         await persistTerminalCheckpoint(run);
     return "all";
+}
+/**
+ * OpenCode 2 wakes an idle session for each background completion. When no
+ * notice in the turn needs the model, a Run would hold an empty user message,
+ * and the model answers that. Deferred notices ride with the next message.
+ */
+async function endQuietShellWake(callOptions) {
+    const sessionKey = opencodeSessionKey(callOptions);
+    const { prompt } = callOptions;
+    if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+        || !computeAllowTools(extractTools(callOptions).length, callOptions.toolChoice))
+        return false;
+    const { end, notes, media } = liveTail(prompt);
+    if (notes.length === 0 || media.length > 0 || prompt[end - 1]?.role !== "assistant"
+        || notes.some((note) => !quietShellNotice(sessionKey, note)))
+        return false;
+    const conversationId = peekConversationId(sessionKey);
+    if (detectForeignHistory({ sessionKey, conversationId, prompt }))
+        return false;
+    if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop"))
+        return true;
+    // A superseded conversation applies nothing: the host's copy then reaches the next message's turn.
+    await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {
+        const deferred = notes.filter((note) => quietShellNotice(sessionKey, note) === "defer");
+        for (const note of deferred)
+            deferShellNotice(sessionKey, note);
+        if (deferred.length === 0)
+            return undefined;
+        appendUndeliveredHostNotes(sessionKey, [{ notes: deferred, order: nextHostNoteOrder++ }]);
+        return { hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)) };
+    });
+    return true;
 }
 const PLAN_INTERRUPTED_NOTICE = "Plan saving or review was interrupted. No implementation was approved. Send a new message to continue.";
 function interruptedPlanContinuation(prompt, sessionKey, mayStartUserTurn) {
@@ -4242,14 +5547,14 @@ function interruptedPlanContinuation(prompt, sessionKey, mayStartUserTurn) {
     }
     return priorCall >= 0 || extractToolResults(prompt).some(result => calls.has(result.toolCallId));
 }
-function answeredSteerStream(notice) {
+function finishedHostStepStream(notice) {
     return new ReadableStream({
         start(controller) {
             controller.enqueue({ type: "stream-start", warnings: [] });
             if (notice) {
-                controller.enqueue({ type: "text-start", id: "plan-interrupted" });
-                controller.enqueue({ type: "text-delta", id: "plan-interrupted", delta: notice });
-                controller.enqueue({ type: "text-end", id: "plan-interrupted" });
+                controller.enqueue({ type: "text-start", id: "finished-host-step" });
+                controller.enqueue({ type: "text-delta", id: "finished-host-step", delta: notice });
+                controller.enqueue({ type: "text-end", id: "finished-host-step" });
             }
             controller.enqueue({
                 type: "finish",
@@ -4358,10 +5663,7 @@ function appendedInjectionsInRebuild(failed, prompt) {
         if (injection.notes.every((note) => deferred.includes(note)))
             continue;
         // The seed `startSession` builds for a completed-tool-results rebase.
-        seeded ??= extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "all" })
-            .filter((message) => message.role === "user")
-            .map((message) => message.content)
-            .join("\n\n");
+        seeded ??= seededUserText(extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "all" }));
         if (!injection.notes.every((note) => seeded.includes(note.trim()))) {
             trace(`recovery: appended-not-in-history kind=note injectionId=${injection.injectionId} ` +
                 `sessionId=${failed.sessionId}`);
@@ -4370,26 +5672,25 @@ function appendedInjectionsInRebuild(failed, prompt) {
     }
     return true;
 }
-async function loadAvailableModels() {
-    const cacheDir = opencodeGlobalCacheDir();
+async function loadAvailableModels(cacheDir) {
+    const filePath = cacheFilePath(cacheDir);
+    let generation = "missing";
     try {
-        const filePath = cacheFilePath(cacheDir);
-        let mtime = 0;
-        try {
-            const stat = await fs.promises.stat(filePath);
-            mtime = stat.mtimeMs;
-        }
-        catch {
-            // file missing — fall through with mtime=0
-        }
-        // Re-read when the file changed (discoverModels background refresh).
-        if (mtime !== _availableModelsMtimeMs) {
-            const cached = await readCache(cacheDir);
-            _availableModels = cached?.models;
-            _availableModelsMtimeMs = mtime;
-        }
+        const stat = await fs.promises.stat(filePath);
+        generation = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     }
-    catch { /* ignore */ }
+    catch {
+        // A missing cache must not reuse another root's catalog.
+    }
+    if (availableModelsCache?.filePath === filePath && availableModelsCache.generation === generation) {
+        return availableModelsCache.models;
+    }
+    // readCache handles missing, unreadable and invalid files as absent metadata.
+    const models = (await readCache(cacheDir))?.models;
+    availableModelsCache = { filePath, generation, models };
+    // Return this read's snapshot; another request can load a different root
+    // while this request awaits its agent origin or constructs its context.
+    return models;
 }
 function resolveApiBaseURL(options) {
     return options.apiBaseURL ?? process.env.CURSOR_API_BASE_URL ?? `https://${CURSOR_API_HOST}`;
@@ -4439,12 +5740,13 @@ async function nextFrameWithSemanticDeadline(session) {
     }
 }
 /**
- * Hand a background or soft-background shell to a supervised terminal record.
- * Where that is unavailable (native Windows, runtime storage this conversation
- * never advertised or cannot create), the request keeps the unmanaged
- * background wrappers it already carries.
+ * Classic OpenCode 1.x fallback: hand a background or soft-background shell to
+ * a supervised terminal record. OpenCode 2.x uses native tool args instead
+ * (`nativeOpenCode2`); callers must skip this when that flag is set.
+ * Where supervised storage is unavailable (native Windows, missing
+ * terminals_folder), the request keeps the unmanaged background wrappers.
  */
-function manageBackgroundShell(parsed, policy, context) {
+function manageBackgroundShell(parsed, policy, context, sessionKey, cacheDir) {
     const workspaceRoot = workspaceRootFromRequestContext(context);
     // The host runs the command in the directory its wrapper records, so
     // OpenCode 2's shell hook can correlate the two by command and directory.
@@ -4477,6 +5779,9 @@ function manageBackgroundShell(parsed, policy, context) {
         ...parsed.resultMetadata,
         managed_command: managed.command,
         managed_job_directory: managed.directory,
+        managed_terminal_file: managed.file,
+        ...(cacheDir ? { classic_watch_cache: cacheDir } : {}),
+        ...(sessionKey ? { session_key: sessionKey } : {}),
         managed_shell_path: policy.shellPath,
     };
 }
@@ -4528,10 +5833,13 @@ export async function pump(session, controller, ids, abortSignal) {
         }
         return replaySafety.applyTo(failure);
     };
-    const { reasoningId } = ids;
-    // Rotated when a plan review must be its own fragment (see `emitPlanReview`).
+    // Rotated whenever a span ends mid-Run, so a later span never reuses an ended
+    // id, and when a plan review must be its own fragment (see `emitPlanReview`).
     let textId = ids.textId;
+    let reasoningId = ids.reasoningId;
     let planReviewTextId = 0;
+    let endedSpans = 0;
+    const nextSpanId = (id) => `${id}:${++endedSpans}`;
     const advertisedToolNames = advertisedToolNamesFromDescriptors(session.toolDescriptors);
     const advertisedToolNameSet = new Set(advertisedToolNames.map((name) => resolveCustomWebToolAlias(name, session.toolAliases)));
     // The epoch catalog still lists `edit`/`write` after a switch to a GPT model; this turn's host list picks the file tool.
@@ -4589,14 +5897,16 @@ export async function pump(session, controller, ids, abortSignal) {
     /** Model output this step streamed to the host: its output estimate until `TurnEnded`. */
     let stepOutputChars = 0;
     let stepReasoningChars = 0;
-    const safeEnqueue = (part) => {
-        if (streamClosed)
+    const safeEnqueue = (part, modelOutput = true) => {
+        if (streamClosed || !controller)
             return false;
         try {
             controller.enqueue(part);
-            stepOutputChars += streamedOutputChars(part);
-            if (part.type === "reasoning-delta")
-                stepReasoningChars += part.delta.length;
+            if (modelOutput) {
+                stepOutputChars += streamedOutputChars(part);
+                if (part.type === "reasoning-delta")
+                    stepReasoningChars += part.delta.length;
+            }
             if (session.openCodeSessionId) {
                 recordEmittedPart(session.openCodeSessionId, session.conversationId, part);
             }
@@ -4609,6 +5919,10 @@ export async function pump(session, controller, ids, abortSignal) {
         }
     };
     const safeError = (err) => {
+        // A history import has no host stream to report an error through. Let its
+        // caller reject rather than adopt a checkpoint from an unfinished Run.
+        if (!controller)
+            throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err });
         if (streamClosed)
             return;
         try {
@@ -4876,9 +6190,14 @@ export async function pump(session, controller, ids, abortSignal) {
     };
     /** AI SDK V3 requires text-end / reasoning-end before finish or tool-call. */
     const closeOpenSpans = () => {
+        thinking.boundary();
         for (const part of spanEndParts({ textStarted, reasoningStarted, textId, reasoningId })) {
             safeEnqueue(part);
         }
+        if (reasoningStarted)
+            reasoningId = nextSpanId(ids.reasoningId);
+        if (textStarted)
+            textId = nextSpanId(ids.textId);
         reasoningStarted = false;
         textStarted = false;
     };
@@ -4899,7 +6218,7 @@ export async function pump(session, controller, ids, abortSignal) {
         // but Cursor still narrates and tries tools first; those calls are refused.
         // Hold its text so the narration before a refused call can be dropped and
         // only the answer reaches the host (a title is the first line of it).
-        if (!session.allowTools) {
+        if (!session.allowTools && controller) {
             toollessText += withParagraphBreak(toollessText, text);
             return;
         }
@@ -4916,21 +6235,25 @@ export async function pump(session, controller, ids, abortSignal) {
         }
         emitVisibleText(text);
     };
-    const emitVisibleText = (input) => {
-        const text = withParagraphBreak(assistantText, input);
-        assistantText += text;
-        replaySafety.markBarrier("visible-text");
+    const emitVisibleText = (input, modelOutput = true) => {
+        const broken = withParagraphBreak(assistantText, input);
+        assistantText += broken;
+        const text = textStarted ? broken : input;
+        if (controller)
+            replaySafety.markBarrier("visible-text");
         // Close reasoning before text (hosts expect reasoning-end before text-start).
         if (reasoningStarted && !textStarted) {
             safeEnqueue({ type: "reasoning-end", id: reasoningId });
             reasoningStarted = false;
+            reasoningId = nextSpanId(ids.reasoningId);
         }
         if (!textStarted) {
             safeEnqueue({ type: "text-start", id: textId });
             textStarted = true;
         }
-        session.usageEstimate.outputTokens += estimateTokens(text.length);
-        safeEnqueue({ type: "text-delta", id: textId, delta: text });
+        if (modelOutput)
+            session.usageEstimate.outputTokens += estimateTokens(text.length);
+        safeEnqueue({ type: "text-delta", id: textId, delta: text }, modelOutput);
     };
     /**
      * The plan body arrives on the interaction query, after the model may already
@@ -4950,7 +6273,14 @@ export async function pump(session, controller, ids, abortSignal) {
     const emitReasoning = (text) => {
         if (!text)
             return;
-        replaySafety.markBarrier("visible-reasoning");
+        if (controller)
+            replaySafety.markBarrier("visible-reasoning");
+        // Text after this reasoning must show below it, not join the text above.
+        if (textStarted) {
+            safeEnqueue({ type: "text-end", id: textId });
+            textStarted = false;
+            textId = nextSpanId(ids.textId);
+        }
         if (!reasoningStarted) {
             safeEnqueue({ type: "reasoning-start", id: reasoningId });
             reasoningStarted = true;
@@ -4958,6 +6288,11 @@ export async function pump(session, controller, ids, abortSignal) {
         session.usageEstimate.outputTokens += estimateTokens(text.length);
         safeEnqueue({ type: "reasoning-delta", id: reasoningId, delta: text });
     };
+    const thinking = new ThinkingBlocks(emitReasoning, (note) => {
+        textBreakPending = true;
+        emitText(note);
+        textBreakPending = true;
+    });
     const owedPendingCount = () => {
         let owed = 0;
         for (const pending of session.pending.values())
@@ -5012,9 +6347,23 @@ export async function pump(session, controller, ids, abortSignal) {
         safeEnqueue({ type: "tool-input-start", id: row.toolCallId, toolName });
         closeEarlyRow(row, { kind: "outcome", text, isError: true });
     };
+    const planOutcomeNotice = () => session.planReviewDeclined ? "Plan execution was not approved."
+        : session.planSaved ? "Plan saved." : undefined;
+    const reportQuietPlanOutcome = () => {
+        const notice = planOutcomeNotice();
+        if (!notice || assistantText.trim())
+            return false;
+        // This is the host-visible final step. Record it before saving provenance,
+        // or a resumed process will mistake the notice for a different provider.
+        emitVisibleText(notice, false);
+        return true;
+    };
     const emitFinish = (te, reason, settledUsage, settledSource, options) => {
         settleOpenEarlyRows(reason.unified === "tool-calls" && emittedHostTools > 0);
         flushToollessText();
+        if (reason.unified === "stop") {
+            sessionManager.settleTurn(session, planOutcomeNotice() ?? "The previous tool step is already complete.");
+        }
         closeOpenSpans();
         if (options?.unbilled && !te) {
             // Calls released from a hold belong to a Cursor step already booked with
@@ -5398,6 +6747,11 @@ export async function pump(session, controller, ids, abortSignal) {
         if (next.done) {
             settleOpenEarlyRows();
             closeOpenSpans();
+            if (streamClosed) {
+                clearParallelStep();
+                sessionManager.closeUnlessPending(session);
+                return;
+            }
             trace("pump: frames iterator ended before turn_ended");
             if (finishInterruptedTools("remote-clean-close"))
                 return;
@@ -5434,6 +6788,9 @@ export async function pump(session, controller, ids, abortSignal) {
                     || (session.pending.size === 0 && isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId)))) {
                 // Cancellation is an explicit terminal acknowledgment, not TurnEnded.
                 // Preserve its final checkpoint without inventing aggregate billing.
+                reportQuietPlanOutcome();
+                if (session.openCodeSessionId)
+                    finishEmittedStep(session.openCodeSessionId, session.conversationId);
                 await persistTerminalCheckpoint(session);
                 trace(session.planReviewDeclined
                     ? "create_plan: Run cancellation acknowledged after execution was declined"
@@ -5453,6 +6810,7 @@ export async function pump(session, controller, ids, abortSignal) {
             payload = decodeFramePayload(frame);
         }
         catch (e) {
+            thinking.boundary();
             replaySafety.markBarrier("unknown-or-malformed-frame");
             onlyControlFrames = false;
             trace(`gunzip FAILED (skipping frame): flags=0x${frame.flags.toString(16)} len=${frame.payload.length} err=${e.message}`);
@@ -5466,6 +6824,7 @@ export async function pump(session, controller, ids, abortSignal) {
             // A single malformed/truncated frame must not abort the whole turn
             // (protobufjs throws "index out of range: …" on length overruns). Log it
             // and keep pumping.
+            thinking.boundary();
             replaySafety.markBarrier("unknown-or-malformed-frame");
             onlyControlFrames = false;
             const channel = responseRequiredChannel(payload);
@@ -5508,6 +6867,8 @@ export async function pump(session, controller, ids, abortSignal) {
         if (replayFrame?.barrier === "display-tool-lifecycle") {
             replaySafety.recordToolLifecycle(replayFrame.toolLifecycle);
             acknowledgeHostResults(session, replayFrame.toolLifecycle, frame);
+            if (!observedHeldShellWaits.delete(frame))
+                applyShellWaitLifecycle(session, replayFrame.toolLifecycle);
         }
         else if (iu?.user_message_appended && replayFrame?.barrier === "stateful-interaction") {
             const injection = takeAppendedInjection(session.injections, replayFrame.appendedUserMessage);
@@ -5535,7 +6896,8 @@ export async function pump(session, controller, ids, abortSignal) {
                 `interaction_query=${interactionQuery ? "yes" : "no"} ` +
                 `checkpoint=${checkpointRaw ? "yes" : "no"}`);
         }
-        if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || esm) {
+        const newExec = !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload));
+        if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || newExec) {
             textBreakPending = true;
         }
         if (session.parallelStep
@@ -5548,7 +6910,7 @@ export async function pump(session, controller, ids, abortSignal) {
                 // Setup probes and requests about a call already sent (Cursor retries
                 // force-background while a held shell runs) are control traffic, like
                 // heartbeat/KV.
-                exec: !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload)),
+                exec: newExec,
                 interactionQuery: !!interactionQuery,
                 textDelta: !!iu?.text_delta,
                 thinkingDelta: !!iu?.thinking_delta,
@@ -5563,12 +6925,12 @@ export async function pump(session, controller, ids, abortSignal) {
                 if (bytes && bytes.length > 0) {
                     cacheDiagnostics.checkpointUpdates++;
                     const observation = checkpointObservation(session, frame);
+                    recordCheckpointedHostNotes(session, bytes);
                     setCheckpoint(session.conversationId, bytes, observation);
                     noteCheckpoint(session.openCodeSessionId, bytes);
                     if (!isPlanTurnEnding())
                         acceptResumeCheckpoint(session, bytes, frame);
                     markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId);
-                    forgetCheckpointedHostNotes(session);
                     noteRunImageCheckpoint(session, bytes, frame);
                     const rawTokenDetails = decodeConversationTokenDetails(bytes);
                     // A zero reading leaves the reset on the guard until the next positive one.
@@ -5596,11 +6958,26 @@ export async function pump(session, controller, ids, abortSignal) {
                     }
                 }
             }
+            const malformed = replayFrame?.barrier === "unknown-or-malformed-frame";
+            const beforeOutput = !!(iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
+                || iu?.tool_requests_listed || iu?.text_delta || iu?.turn_ended || interactionQuery || newExec);
+            if (malformed || beforeOutput || iu?.tool_call_completed || iu?.user_message_appended
+                || iu?.step_started || iu?.step_completed || iu?.summary_started || iu?.summary || iu?.summary_completed) {
+                thinking.boundary(beforeOutput && !malformed);
+            }
             if (iu?.text_delta && !session.planReviewDeclined) {
                 emitText(iu.text_delta.text ?? "");
             }
             else if (iu?.thinking_delta && !session.planReviewDeclined) {
-                emitReasoning(iu.thinking_delta.text ?? "");
+                const delta = iu.thinking_delta;
+                // A title or summary must never acquire a progress note as its first line.
+                if (session.allowTools && controller && !malformed)
+                    thinking.append(delta.text, delta.thinking_style);
+                else
+                    emitReasoning(delta.text);
+            }
+            else if (iu?.thinking_completed && !malformed) {
+                thinking.complete(iu.thinking_completed.narration);
             }
             else if (iu?.turn_ended) {
                 if (emittedHostTools > 0) {
@@ -5631,6 +7008,7 @@ export async function pump(session, controller, ids, abortSignal) {
                 // TurnEnded counts what this Run streamed; a reopened Run estimates only its own output.
                 stepOutputChars = 0;
                 stepReasoningChars = 0;
+                const reportedPlanOutcome = reportQuietPlanOutcome();
                 if (session.openCodeSessionId)
                     finishEmittedStep(session.openCodeSessionId, session.conversationId);
                 confirmRunImagesAtTurnEnd(session);
@@ -5657,6 +7035,7 @@ export async function pump(session, controller, ids, abortSignal) {
                 }
                 if (typeof session.reopenWithUserMessage === "function"
                     && !session.planReviewDeclined
+                    && !reportedPlanOutcome
                     && !isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId)
                     // A steer Cursor did not take runs as OpenCode's next step; a nudge would delay it.
                     && steers.leftToHost === 0
@@ -5679,6 +7058,7 @@ export async function pump(session, controller, ids, abortSignal) {
                         await session.reopenWithUserMessage(progressOnlyContinuationPrompt(workspaceRootFromRequestContext(session.requestContext)), abortSignal);
                         invalidateResumeCheckpoint(session, beforeFollowup);
                         endingTurns.delete(session);
+                        closeOpenSpans();
                         assistantText = "";
                         continue;
                     }
@@ -5930,9 +7310,8 @@ export async function pump(session, controller, ids, abortSignal) {
                     }
                 }
                 else if (esm.list_mcp_resources_exec_args) {
-                    // Native Cursor exec (agent.v1 field 17), no OpenCode route under
-                    // Option B — see tasks/plans/fix-cursor-mcp-resource-exec.md. Answer
-                    // with Cursor's own no-client-qualifies shape and keep pumping.
+                    // Native Cursor exec (agent.v1 field 17). OpenCode's resource tools
+                    // use the ordinary MCP path. Answer with Cursor's empty-list fallback.
                     const args = esm.list_mcp_resources_exec_args;
                     const server = typeof args.server === "string" ? args.server : "";
                     try {
@@ -6012,13 +7391,18 @@ export async function pump(session, controller, ids, abortSignal) {
                                 continue;
                         }
                     }
-                    const runtimeMessages = await runtimeExecMessages(esm, session.requestContext, session.allowTools);
+                    let completedTerminal;
+                    const runtimeMessages = await runtimeExecMessages(esm, session.requestContext, session.allowTools, session.openCodeSessionId, (record) => { completedTerminal = record; });
                     if (runtimeMessages) {
                         for (const message of runtimeMessages) {
                             await writeWithBackpressure(session.stream, message, `runtime metadata reply id=${esmId}`);
                         }
-                        if (isTerminalRecordRead(esm, session.requestContext))
+                        if (isTerminalRecordRead(esm, session.requestContext)) {
                             replaySafety.recordProviderAnswer(esmId, "terminal-read");
+                            const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined;
+                            if (shellId !== undefined && session.openCodeSessionId)
+                                markShellCompletionSeen(session.openCodeSessionId, shellId);
+                        }
                         if (displayCallId)
                             session.displayToolCalls.delete(displayCallId);
                         disposeExecCall();
@@ -6066,10 +7450,11 @@ export async function pump(session, controller, ids, abortSignal) {
                         // canonical read over MCP. It still must not ask the host to approve
                         // access to provider-owned cache metadata.
                         if (parsed.toolName === "read" && parsed.resultField === "mcp_result") {
+                            let completedTerminal;
                             const internalRead = await runtimeExecMessages({
                                 id: parsed.id,
                                 read_args: { ...parsed.args, path: opencodePathArg(parsed.args) },
-                            }, session.requestContext, session.allowTools);
+                            }, session.requestContext, session.allowTools, session.openCodeSessionId, (record) => { completedTerminal = record; });
                             if (internalRead) {
                                 const reply = decodeMessage("AgentClientMessage", internalRead[0]);
                                 const read = reply.exec_client_message.read_result;
@@ -6080,6 +7465,9 @@ export async function pump(session, controller, ids, abortSignal) {
                                 });
                                 for (const message of frames)
                                     await writeWithBackpressure(session.stream, message, `runtime MCP read reply id=${esmId}`);
+                                const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined;
+                                if (shellId !== undefined && session.openCodeSessionId)
+                                    markShellCompletionSeen(session.openCodeSessionId, shellId);
                                 if (displayCallId)
                                     session.displayToolCalls.delete(displayCallId);
                                 disposeExecCall();
@@ -6398,8 +7786,11 @@ export async function pump(session, controller, ids, abortSignal) {
                             continue;
                         }
                         const shellPolicy = shellPolicyFromMetadata(parsed.resultMetadata);
-                        if (shellPolicy && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)) {
-                            manageBackgroundShell(parsed, shellPolicy, session.requestContext);
+                        // OpenCode 2.x soft-bg / spawn use native tool args; skip the supervisor.
+                        if (shellPolicy
+                            && !shellPolicy.nativeOpenCode2
+                            && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)) {
+                            manageBackgroundShell(parsed, shellPolicy, session.requestContext, session.openCodeSessionId, session.cacheDir);
                         }
                         if (displayCallId) {
                             session.displayToolCalls.delete(displayCallId);
@@ -6425,7 +7816,21 @@ export async function pump(session, controller, ids, abortSignal) {
                             || parsed.resultField === "shell_result"
                             || parsed.resultField === "background_shell_spawn_result"
                             || shellPolicy !== undefined) {
-                            registerCursorShellCall(tc.toolCallId, parsed.resultMetadata);
+                            const root = runtimeRootFromContext(session.requestContext);
+                            const terminalsFolder = root ? path.join(root, "terminals") : undefined;
+                            const shellMeta = shellPolicy?.nativeOpenCode2
+                                ? {
+                                    ...parsed.resultMetadata,
+                                    working_directory: path.resolve(workspaceRootFromRequestContext(session.requestContext), shellPolicy.workingDirectory || "."),
+                                    ...(terminalsFolder ? { terminals_folder: terminalsFolder } : {}),
+                                    ...(session.openCodeSessionId ? { session_key: session.openCodeSessionId } : {}),
+                                }
+                                : parsed.resultMetadata && session.openCodeSessionId
+                                    ? { ...parsed.resultMetadata, session_key: session.openCodeSessionId }
+                                    : parsed.resultMetadata;
+                            registerCursorShellCall(tc.toolCallId, shellMeta);
+                            if (shellMeta)
+                                parsed.resultMetadata = shellMeta;
                         }
                         // Keep the stream open; the result arrives on the next doStream call.
                         sessionManager.registerPending(parsed.id, session, parsed.resultField, parsed.toolName, false, parsed.resultMetadata);
@@ -6483,6 +7888,10 @@ export async function pump(session, controller, ids, abortSignal) {
                             rethrowTransportWriteFailure(error);
                             failRunProtocol("Cursor unsupported exec deny reply failed", RUN_REPLY_FAILED);
                         }
+                        // A request about a call already sent (force-background) is refused with a bare status:
+                        // nothing ran and the model was told nothing, so a history rebuild needs no result for it.
+                        if (isExecRequestWithoutNewCall(variantField))
+                            replaySafety.recordProviderAnswer(esmId, "force-background");
                         trace(`exec: SOFT-DENIED ${variant.requestName} id=${esmId}`);
                         disposeExecCall();
                         if (closeIfParallelStepComplete())
@@ -6989,16 +8398,12 @@ const TOOL_MEDIA_CAPTION = "Attached media from tool result:";
 // of `Instructions from: <absolute path>\n<content>` blocks (the same text
 // OpenCode 1 puts in a read's <system-reminder>). No marker reaches the provider.
 const OPENCODE_INSTRUCTIONS = /^Instructions from: (?:\/|[A-Za-z]:[\\/])/;
-// OpenCode 2 ShellResult.notification, packages/core/src/shell/result.ts.
-// Its raw command may contain quotes or newlines. Keep the complete notice as
-// context; do not derive execution status by parsing its command or output.
-const OPENCODE_SHELL_NOTIFICATION = /^<shell id="[^"\r\n]+" state="(?:completed|cancelled|error)" command="[\s\S]*">\r?\n[\s\S]*\r?\n<\/shell>$/;
 function wrappedHostNote(text, open, close) {
     return text.startsWith(open) && text.endsWith(close);
 }
 function hostTailNote(message) {
     if (message.role === "system")
-        return { text: message.content };
+        return { notes: [message.content] };
     if (message.role !== "user" || !Array.isArray(message.content) || message.content.length === 0)
         return undefined;
     const [first, ...media] = message.content;
@@ -7013,7 +8418,7 @@ function hostTailNote(message) {
         const text = part.text.trim();
         if (wrappedHostNote(text, SYSTEM_UPDATE_OPEN, SYSTEM_UPDATE_CLOSE)
             || OPENCODE_INSTRUCTIONS.test(text)
-            || OPENCODE_SHELL_NOTIFICATION.test(text)) {
+            || isBackgroundResultHostNote(text)) {
             texts.push(text);
             append = true;
             continue;
@@ -7028,7 +8433,7 @@ function hostTailNote(message) {
     // Cursor to keep planning after the user already approved execution.
     if (!append)
         return reminderOnly ? {} : undefined;
-    return { text: texts.join("\n") };
+    return { notes: texts };
 }
 /**
  * Host notes between the previous reply and the closing user message, e.g. an
@@ -7046,8 +8451,8 @@ export function hostNotesBeforeUserTurn(prompt) {
         const note = hostTailNote(prompt[index]);
         if (!note)
             break;
-        if (note.text)
-            notes.unshift(note.text);
+        if (note.notes)
+            notes.unshift(...note.notes);
     }
     return notes;
 }
@@ -7063,8 +8468,8 @@ function liveTail(prompt) {
         const note = hostTailNote(prompt[end - 1]);
         if (!note)
             break;
-        if (note.text)
-            notes.unshift(note.text);
+        if (note.notes)
+            notes.unshift(...note.notes);
         if (note.media)
             media.unshift(...note.media);
         end--;
@@ -7265,7 +8670,7 @@ function toolResultOutputToText(output, toolName) {
             if (!part)
                 return joined;
             const hostNotice = (toolName === "shell" || toolName === "bash") && index === blocks.length - 1
-                && /^(?:Exited with code [1-9]\d*|Killed by \S+|Timed out before completion)$/.test(part);
+                && /^(?:Command timed out[^\n]*\n)?Exit code: (?:[1-9]\d*(?: \(SIG[A-Z0-9]+\))?|unknown)$/.test(part);
             return hostNotice && joined && !joined.endsWith("\n") ? `${joined}\n${part}` : joined + part;
         }, "");
         return { text, isError };
@@ -7515,15 +8920,10 @@ export function cursorTurnEndedProviderMetadata(te, tokenDetails, contextSource)
     };
 }
 /** Partial assistant output may grow on a host retry; it is not a new user turn. */
-export function retryTurnKey(prompt, withoutLastInterruptionNotice = false) {
-    // OpenCode 2 runner/llm.ts emits this synthetic after an incomplete stream;
-    // runner/to-llm-message.ts lowers it to an ordinary user text part. Limit
-    // recognition to exact, standalone text after assistant output. A plugin's
-    // trailing host-note parts do not identify a user turn: they may appear only
-    // on this request and disappear from the next request's history. Normalize
-    // them for hashing only. The budget admits the continuation only after a
-    // requested host retry and remembers its full key across tool steps.
-    const interrupted = "The previous response was interrupted. Continue from where you left off without repeating completed content.";
+export function retryTurnKey(prompt) {
+    // A plugin's trailing host-note parts do not identify a user turn: they may
+    // appear only on this request and disappear from the next request's history.
+    // Normalize them for hashing only.
     const messages = prompt.filter(message => message.role !== "system" && !hostTailNote(message)).map(message => {
         if (message.role !== "user")
             return message;
@@ -7535,19 +8935,10 @@ export function retryTurnKey(prompt, withoutLastInterruptionNotice = false) {
     let end = messages.length;
     while (end > 0 && messages[end - 1].role !== "user")
         end--;
-    const last = messages[end - 1];
-    if (withoutLastInterruptionNotice && last?.role === "user" && last.content.length === 1
-        && last.content[0]?.type === "text" && last.content[0].text === interrupted
-        && messages[end - 2]?.role === "assistant") {
-        // Remove only this continuation, retaining earlier literal user requests.
-        end--;
-        while (end > 0 && messages[end - 1].role !== "user")
-            end--;
-    }
     return createHash("sha256").update(JSON.stringify(messages.slice(0, end))).digest("hex");
 }
 /** All user messages after the last assistant/tool boundary form one live user turn. */
-export function liveUserTurn(prompt) {
+export function liveUserTurn(prompt, opts) {
     let start = prompt.length;
     while (start > 0 && (prompt[start - 1].role === "user" || prompt[start - 1].role === "system"))
         start--;
@@ -7556,7 +8947,12 @@ export function liveUserTurn(prompt) {
             start++;
     if (start === prompt.length)
         return undefined;
-    const texts = prompt.slice(start).flatMap((message) => message.role === "user" && !hostTailNote(message) ? [extractUserText(message)] : []);
+    const texts = prompt.slice(start).flatMap((message) => {
+        if (message.role !== "user" || hostTailNote(message))
+            return [];
+        const text = extractUserText(message);
+        return opts?.omit?.(text) ? [] : [text];
+    });
     return { start, text: texts.join("\n\n") || "." };
 }
 /**
@@ -7587,22 +8983,22 @@ export function extractPromptHistory(prompt, options) {
         if (!options?.preserveTrailingUser && options?.liveTurnStart !== undefined && messageIndex >= options.liveTurnStart)
             break;
         const m = prompt[messageIndex];
-        if (m.role === "system") {
-            if (typeof m.content === "string" && m.content.length > 0) {
-                out.push({ role: "system", content: m.content });
-            }
-            continue;
-        }
+        // System messages travel as the system-instructions rule, never as history.
         if (m.role === "user") {
             const text = extractUserText(m);
-            if (text && text !== ".")
-                out.push({ role: "user", content: text });
+            if (text && text !== ".") {
+                const seed = { role: "user", content: text };
+                out.push(seed);
+                options?.seeds?.set(messageIndex, seed);
+            }
             continue;
         }
         if (m.role === "assistant") {
             const text = extractAssistantHistoryText(m);
-            if (text)
-                appendSeedHistory(out, "assistant", text);
+            if (text) {
+                const seed = appendSeedHistory(out, "assistant", text);
+                options?.seeds?.set(messageIndex, seed);
+            }
             continue;
         }
         if (m.role === "tool" && Array.isArray(m.content)) {
@@ -7625,8 +9021,10 @@ export function extractPromptHistory(prompt, options) {
                     isError: result.isError,
                 }));
             }
-            if (results.length > 0)
-                appendSeedHistory(out, "user", results.join("\n\n"));
+            if (results.length > 0) {
+                const seed = appendSeedHistory(out, "user", results.join("\n\n"));
+                options?.seeds?.set(messageIndex, seed);
+            }
         }
     }
     // Live user message is the Run action, not seed history.
@@ -7660,47 +9058,75 @@ function extractAssistantHistoryText(msg) {
     return texts.join("\n");
 }
 function appendSeedHistory(out, role, content) {
-    if (!content)
-        return;
     const last = out[out.length - 1];
     if (last?.role === role) {
         last.content += `\n\n${content}`;
-        return;
+        return last;
     }
-    out.push({ role, content });
+    const seed = { role, content };
+    out.push(seed);
+    return seed;
 }
-/** Share of the target context a foreign-history rebase may fill before compaction. */
-export const FOREIGN_HISTORY_REBASE_CONTEXT_SHARE = 0.8;
+/** The seed budget of a route with a measured silent cutoff, or undefined (no check, like Cursor CLI). */
+export function measuredContextBudget(cursorModelId) {
+    return Object.hasOwn(CURSOR_EFFECTIVE_CONTEXT, cursorModelId)
+        ? Math.floor(CURSOR_EFFECTIVE_CONTEXT[cursorModelId] * MEASURED_CONTEXT_SHARE)
+        : undefined;
+}
+function seedTokens(history, extraChars) {
+    return estimateTokens(history.reduce((sum, message) => sum + message.content.length, 0) + extraChars);
+}
 /**
- * A foreign-history rebase replays the full host history. When that cannot fit,
- * fail before opening a Run with an error hosts classify as context overflow
- * (HTTP 413 + "prompt is too long"), so the host compacts and retries.
+ * Cursor CLI sends history without a size check and Cursor's harness
+ * summarizes what does not fit. A route measured to drop older input silently
+ * instead (`src/effective-context-data.ts`) would lose the oldest turns
+ * without notice, so a seed over its budget fails before opening a Run with
+ * the error hosts classify as context overflow (HTTP 413 + "prompt is too
+ * long"), and the host compacts. Other models are not checked.
  */
-export function assertForeignHistoryRebaseFits(input) {
-    const documented = getDocumentedCursorModelContext(input.cursorModelId);
-    // Max mode does not imply the model's largest tier: Opus 300k Fast is a
-    // max-mode variant with a 300k window.
-    const variantContext = parseCursorContextLimit(input.parameters?.find((parameter) => parameter.id === "context")?.value);
-    const limit = variantContext ?? (input.maxMode
-        ? (input.modelInfo?.maxContextForMaxMode ?? documented?.maxContextForMaxMode ?? 1_000_000)
-        : (input.modelInfo?.maxContext ?? documented?.maxContext ?? 200_000));
-    const chars = input.history.reduce((sum, message) => sum + message.content.length, 0)
-        + (input.systemPrompt?.length ?? 0)
-        + input.userText.length;
-    const tokens = estimateTokens(chars);
-    const budget = Math.floor(limit * FOREIGN_HISTORY_REBASE_CONTEXT_SHARE);
+export function assertMeasuredContextFits(input) {
+    const budget = measuredContextBudget(input.cursorModelId);
+    if (budget === undefined)
+        return;
+    const tokens = seedTokens(input.history, (input.systemPrompt?.length ?? 0) + input.userText.length);
     if (tokens <= budget)
         return;
-    trace(`foreign-history rebase too large: model=${input.cursorModelId} estimatedTokens=${tokens} ` +
-        `budget=${budget} limit=${limit} → requesting host compaction`);
+    trace(`seed over measured context: model=${input.cursorModelId} estimatedTokens=${tokens} budget=${budget} ` +
+        "→ requesting host compaction");
     throw new APICallError({
-        message: `prompt is too long: rebasing this session onto Cursor needs ~${tokens} tokens, ` +
-            `over ${budget} of the ${limit}-token context`,
+        message: `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
+            `over the ${budget} its route reliably keeps`,
         url: "cursor://agent.v1.AgentService/Run",
         requestBodyValues: {},
         statusCode: 413,
         isRetryable: false,
     });
+}
+/**
+ * The history-import turn of a compaction cannot refuse on size: compaction is
+ * what has to shrink. On a route with a measured cutoff it keeps the newest
+ * messages that fit and says, like Cursor's summarizer, how many it left out,
+ * so the loss is explicit instead of silent.
+ */
+export function trimHistoryToMeasuredContext(cursorModelId, history, extraChars) {
+    const budget = measuredContextBudget(cursorModelId);
+    if (budget === undefined || history.length === 0 || seedTokens(history, extraChars) <= budget)
+        return [...history];
+    const kept = [];
+    let chars = extraChars;
+    for (let index = history.length - 1; index >= 0; index--) {
+        const message = history[index];
+        if (estimateTokens(chars + message.content.length) > budget)
+            break;
+        kept.unshift(message);
+        chars += message.content.length;
+    }
+    const omitted = history.length - kept.length;
+    trace(`history import trimmed to measured context: model=${cursorModelId} omitted=${omitted} kept=${kept.length}`);
+    return [
+        { role: "user", content: `[${omitted} earlier message(s) omitted: over ${cursorModelId}'s measured context]` },
+        ...kept,
+    ];
 }
 /** OpenCode session id header, if present. */
 export function opencodeSessionKey(callOptions) {
@@ -7738,12 +9164,11 @@ export async function refreshHeldSessionToolCatalog(session, callOptions) {
     const sessionKey = session.openCodeSessionId;
     const previousAdvertised = session.toolCatalog?.length ?? 0;
     const incomingTools = extractTools(callOptions);
-    const isCompaction = isCompactionCall(callOptions, sessionKey);
     const toolState = await resolveTurnToolState({
         sessionKey,
         incomingTools,
         toolChoice: callOptions.toolChoice,
-        isCompaction,
+        isCompaction: false,
         abortSignal: callOptions.abortSignal,
     });
     // A standalone caller has no host session key for the process catalog cache.
@@ -7949,11 +9374,11 @@ export async function resolveTurnToolState(input) {
     };
 }
 export function resolveTurnConversationReset(input) {
-    const { sessionKey, isCompaction } = input;
-    if (isCompaction) {
+    const { sessionKey } = input;
+    if (input.historyImport) {
         if (sessionKey)
-            rememberPostCompactionRebase(sessionKey);
-        return { reset: true, reason: "compaction" };
+            postCompactionRebaseBySession.delete(sessionKey);
+        return { reset: true, reason: "history-import" };
     }
     if (input.historyRewrite) {
         if (sessionKey)
@@ -7975,15 +9400,17 @@ export function resolveTurnConversationReset(input) {
     return { reset: false };
 }
 export function resetTurnStateForTests() {
+    summarizeReadIdleMsForTests = undefined;
     resetRetryBudgetsForTests();
     resetToolRequestsListedSeenForTests();
     toolCatalogBySession.clear();
     postCompactionRebaseBySession.clear();
+    answeredSummaryBySession.clear();
     promptIdentityBySession.clear();
     mirroredTodosBySession.clear();
     resetHeldHistoryImagesForTests();
     undeliveredHostNotesBySession.clear();
-    interruptedRunHostNotesBySession.clear();
+    checkpointHostNotesBySession.clear();
     steerAnsweringRuns.clear();
     resetHostSteersForTests();
     hostNoteInjectionsBySession.clear();
@@ -7991,7 +9418,39 @@ export function resetTurnStateForTests() {
     resetContextEpochsForTests();
     resetFrozenRequestContextsForTests();
     resetSessionEditsGuidanceForTests();
+    resetShellCompletionsForTests();
+    installShellCompletionReadyHandler();
 }
+/**
+ * When managed background shells finish, enqueue their notes as host notes.
+ * A held Run is injected on the next continuation; an idle session uses the
+ * plugin's synthetic / promptAsync deliverer when one is installed.
+ */
+function installShellCompletionReadyHandler() {
+    setShellCompletionReadyHandler((sessionKey) => {
+        const notes = takeReadyShellCompletionNotes(sessionKey);
+        if (notes.length === 0)
+            return;
+        const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey);
+        if (held && !held.closed && !held.hostInterrupted && !endingTurns.has(held) && !held.stream.isClosed()) {
+            void injectHostNotes(held, notes);
+            return;
+        }
+        // A shell the session's own command killed is no news worth a turn.
+        if (notes.every((note) => isQuietClassicNote(sessionKey, note))) {
+            appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }]);
+            return;
+        }
+        void deliverIdleShellCompletions(sessionKey, notes).then((delivered) => {
+            if (!delivered)
+                appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }]);
+        }, (error) => {
+            appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }]);
+            trace(`shell-completion: idle deliver failed sessionKey=${sessionKey}: ${error instanceof Error ? error.message : error}`);
+        });
+    });
+}
+installShellCompletionReadyHandler();
 function extractUserText(lastUser) {
     if (!lastUser)
         return ".";
@@ -8011,9 +9470,8 @@ function extractUserText(lastUser) {
     return ".";
 }
 function foldStreamParts(parts) {
-    let text = "";
-    let reasoning = "";
     const content = [];
+    let span;
     let finishReason = { unified: "stop", raw: undefined };
     let providerMetadata;
     let usage = {
@@ -8021,10 +9479,17 @@ function foldStreamParts(parts) {
         outputTokens: { total: undefined, text: undefined, reasoning: undefined },
     };
     for (const part of parts) {
-        if (part.type === "text-delta")
-            text += part.delta;
-        else if (part.type === "reasoning-delta")
-            reasoning += part.delta;
+        if (part.type === "text-delta" || part.type === "reasoning-delta") {
+            const type = part.type === "text-delta" ? "text" : "reasoning";
+            if (span?.type !== type) {
+                span = { type, text: "" };
+                content.push(span);
+            }
+            span.text += part.delta;
+        }
+        else if (part.type === "text-end" || part.type === "reasoning-end") {
+            span = undefined;
+        }
         else if (part.type === "tool-call") {
             if (part.providerExecuted)
                 continue;
@@ -8041,10 +9506,6 @@ function foldStreamParts(parts) {
             providerMetadata = part.providerMetadata;
         }
     }
-    if (reasoning)
-        content.unshift({ type: "reasoning", text: reasoning });
-    if (text)
-        content.unshift({ type: "text", text });
     return {
         content,
         finishReason,

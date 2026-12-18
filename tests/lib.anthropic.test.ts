@@ -7,6 +7,7 @@ const fsMocks = vi.hoisted(() => ({ existsSync: vi.fn((_path: string) => false) 
 const readCredentialsFile = vi.hoisted(() => vi.fn());
 
 import { execFile } from "child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadProviderSource } from "../src/core/provider-source.js";
@@ -14,6 +15,7 @@ import { createQuotaStore } from "../src/core/store.js";
 import {
   anthropicLoginsIdentity,
   buildClaudeCommandInvocation,
+  buildClaudeSubprocessEnv,
   clearAnthropicDiagnosticsCacheForTests,
   getAnthropicDiagnostics,
   hasAnthropicCredentialsConfigured,
@@ -22,11 +24,14 @@ import {
   queryAnthropicQuotaWithOAuth,
   readAnthropicLogins,
   resolveAnthropicOAuth,
+  withClaudeConfigDir,
 } from "../src/lib/anthropic.js";
+import { claudeAgentFolderLabels } from "../src/lib/claude-agent-config.js";
 import {
   bindCredentialSource,
   type CredentialRow,
   createIntegrationCredentialSource,
+  notifyCredentialsChanged,
 } from "../src/lib/opencode-auth.js";
 import { __resetResolvedAuthIdentityForTests } from "../src/lib/resolved-auth-identity.js";
 import { anthropicProvider } from "../src/providers/anthropic.js";
@@ -201,6 +206,7 @@ function bearerTokensSent(): string[] {
 }
 
 beforeEach(() => {
+  readFileMock.mockRejectedValue(ENOENT_ERROR);
   vi.stubGlobal("fetch", fetchMock);
 });
 
@@ -504,40 +510,60 @@ describe("buildClaudeCommandInvocation", () => {
 });
 
 describe("Claude CLI probe", () => {
-  it("returns quota from Claude auth status JSON run from PATH, with no account identity", async () => {
-    mockExecSequence([
-      CLI_VERSION,
-      {
-        stdout: JSON.stringify({
-          authenticated: true,
-          quota: {
-            five_hour: { used_percentage: 57, resets_at: "2026-03-25T18:00:00.000Z" },
-            seven_day: { usedPercentage: 12, resetsAt: "2026-04-01T00:00:00.000Z" },
-            extra_usage: { is_enabled: true, utilization: 37.8 },
-          },
-        }),
-      },
-    ]);
+  it.each([
+    ["Linux", "linux", []],
+    ["macOS", "darwin", [{ code: 44 }]],
+  ] as const)(
+    "returns quota from Claude auth status JSON run from PATH, with no account identity on %s",
+    async (_label, platform, keychainSteps) => {
+      setProcessPlatform(platform);
+      mockExecSequence([
+        CLI_VERSION,
+        {
+          stdout: JSON.stringify({
+            authenticated: true,
+            quota: {
+              five_hour: { used_percentage: 57, resets_at: "2026-03-25T18:00:00.000Z" },
+              seven_day: { usedPercentage: 12, resetsAt: "2026-04-01T00:00:00.000Z" },
+              extra_usage: { is_enabled: true, utilization: 37.8 },
+            },
+          }),
+        },
+        ...keychainSteps,
+      ]);
 
-    const diagnostics = await getAnthropicDiagnostics();
+      const diagnostics = await getAnthropicDiagnostics();
 
-    expect(fsMocks.existsSync).not.toHaveBeenCalled();
-    expect(diagnostics.installed).toBe(true);
-    expect(diagnostics.version).toBe("1.2.3");
-    expect(diagnostics.authStatus).toBe("authenticated");
-    expect(diagnostics.quotaSupported).toBe(true);
-    expect(diagnostics.quotaSource).toBe("claude-auth-status-json");
-    expect(diagnostics.binaryPath).toBe("claude (PATH)");
-    expect(diagnostics.checkedCommands).toEqual(["claude --version", "claude auth status --json"]);
-    expect(diagnostics.quota).toMatchObject({
-      five_hour: { percentRemaining: 43 },
-      seven_day: { percentRemaining: 88 },
-    });
-    expect(diagnostics.quota?.extra_usage).toBeUndefined();
-    await expect(hasAnthropicCredentialsConfigured()).resolves.toBe(true);
-    // Claude CLI quota does not expose an account, so it must stay uncached.
-    await expect(anthropicLoginsIdentity([])).resolves.toBeNull();
-  });
+      expect(fsMocks.existsSync).not.toHaveBeenCalled();
+      expect(diagnostics.installed).toBe(true);
+      expect(diagnostics.version).toBe("1.2.3");
+      expect(diagnostics.authStatus).toBe("authenticated");
+      expect(diagnostics.quotaSupported).toBe(true);
+      expect(diagnostics.quotaSource).toBe("claude-auth-status-json");
+      expect(diagnostics.binaryPath).toBe("claude (PATH)");
+      expect(diagnostics.checkedCommands).toEqual([
+        "claude --version",
+        "claude auth status --json",
+      ]);
+      expect(diagnostics.quota).toMatchObject({
+        five_hour: { percentRemaining: 43 },
+        seven_day: { percentRemaining: 88 },
+      });
+      expect(diagnostics.quota?.extra_usage).toBeUndefined();
+      await expect(hasAnthropicCredentialsConfigured()).resolves.toBe(true);
+      expect(execFileMock).toHaveBeenCalledTimes(2);
+      // Claude CLI quota does not expose an account, so it must stay uncached.
+      await expect(anthropicLoginsIdentity([])).resolves.toBeNull();
+      expect(execFileMock).toHaveBeenCalledTimes(2 + keychainSteps.length);
+      if (platform === "darwin") {
+        expect(execFileMock.mock.lastCall?.[0]).toBe("security");
+        expect(execFileMock.mock.lastCall?.[1]?.slice(0, 2)).toEqual([
+          "find-generic-password",
+          "-s",
+        ]);
+      }
+    },
+  );
 
   it("probes configured Windows Claude .exe paths without cmd wrapping", async () => {
     setProcessPlatform("win32");
@@ -757,6 +783,247 @@ describe("Claude CLI probe", () => {
 });
 
 describe("OAuth credential sources", () => {
+  it.each([undefined, ""])(
+    "uses Claude Code's credentials path when CLAUDE_CONFIG_DIR is %j",
+    async (directory) => {
+      vi.stubEnv("CLAUDE_CONFIG_DIR", directory);
+      setUpCredentialsFileFallback(1);
+      fetchResponseMock.mockResolvedValue(mockResponse(200, USAGE_10_20));
+
+      await getAnthropicDiagnostics();
+
+      expect(readFileMock).toHaveBeenCalledWith(
+        join(directory ?? join(homedir(), ".claude"), ".credentials.json"),
+        "utf8",
+      );
+    },
+  );
+
+  it.each([join(homedir(), "claude-cafe\u0301"), "C:\\Users\\example\\.claude-work"])(
+    "reads the configured directory %s without expanding or prefixing it",
+    async (directory) => {
+      vi.stubEnv("CLAUDE_CONFIG_DIR", directory);
+      setUpCredentialsFileFallback(1);
+      fetchResponseMock.mockResolvedValue(mockResponse(200, USAGE_10_20));
+
+      const diagnostics = await getAnthropicDiagnostics();
+
+      expect(readFileMock).toHaveBeenCalledExactlyOnceWith(
+        join(directory.normalize("NFC"), ".credentials.json"),
+        "utf8",
+      );
+      expect(diagnostics.quota?.five_hour?.percentRemaining).toBe(90);
+    },
+  );
+
+  it("isolates availability, diagnostics and credential identity across directory switches", async () => {
+    const defaultPath = join(homedir(), CREDENTIALS_FILE);
+    const workDirectory = join(homedir(), ".claude-work");
+    const workPath = join(workDirectory, ".credentials.json");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
+    setUpCredentialsFileFallback(2);
+    readFileMock.mockImplementation(async (path: string) => {
+      if (path !== defaultPath && path !== workPath) throw ENOENT_ERROR;
+      return JSON.stringify({
+        claudeAiOauth: { accessToken: path === workPath ? "work-secret" : "personal-secret" },
+      });
+    });
+    fetchResponseMock
+      .mockResolvedValueOnce(mockResponse(200, USAGE_10_20))
+      .mockResolvedValueOnce(
+        mockResponse(200, { five_hour: { utilization: 70 }, seven_day: { utilization: 80 } }),
+      );
+
+    await expect(
+      hasAnthropicCredentialsConfigured({ useClaudeCodeCredentials: true }),
+    ).resolves.toBe(true);
+    const personal = await getAnthropicDiagnostics();
+    const personalIdentity = await anthropicLoginsIdentity([]);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", workDirectory);
+    await expect(
+      hasAnthropicCredentialsConfigured({ useClaudeCodeCredentials: true }),
+    ).resolves.toBe(true);
+    const work = await getAnthropicDiagnostics();
+    const workIdentity = await anthropicLoginsIdentity([]);
+    delete process.env.CLAUDE_CONFIG_DIR;
+    expect(await getAnthropicDiagnostics()).toEqual(personal);
+
+    expect(personal.quota?.five_hour?.percentRemaining).toBe(90);
+    expect(work.quota?.five_hour?.percentRemaining).toBe(30);
+    expect(execFileMock).toHaveBeenCalledTimes(4);
+    expect(bearerTokensSent()).toEqual(["Bearer personal-secret", "Bearer work-secret"]);
+    expect(personalIdentity).not.toBeNull();
+    expect(workIdentity).not.toBeNull();
+    expect(workIdentity).not.toEqual(personalIdentity);
+    expect(JSON.stringify([personal, work, personalIdentity, workIdentity])).not.toMatch(
+      /personal-secret|work-secret/u,
+    );
+  });
+
+  it.each([
+    ["default service with nothing set", undefined, undefined, undefined],
+    ["default service with empty config", "", undefined, undefined],
+    ["hashed config service", " ./cafe\u0301/../work/ ", undefined, " ./caf\u00e9/../work/ "],
+    ["default service with empty secure storage", "./work", "", undefined],
+    ["hashed secure service", "./work", " ./secure\u0301/ ", " ./secur\u00e9/ "],
+  ])("selects %s after a secure-storage switch", async (_label, config, secure, hashInput) => {
+    setProcessPlatform("darwin");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", config);
+    vi.stubEnv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "./previous-secure-storage");
+    const missingKeychain = [CLI_VERSION, CLI_AUTHENTICATED, { code: 44 }];
+    mockExecSequence([...missingKeychain, ...missingKeychain]);
+    readFileMock.mockRejectedValue(ENOENT_ERROR);
+    await getAnthropicDiagnostics();
+    vi.stubEnv("CLAUDE_SECURESTORAGE_CONFIG_DIR", secure);
+    if (secure === undefined) delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+    const diagnostics = await getAnthropicDiagnostics();
+    const hash = createHash("sha256")
+      .update(hashInput ?? "")
+      .digest("hex")
+      .slice(0, 8);
+    const service = `Claude Code-credentials${hashInput === undefined ? "" : `-${hash}`}`;
+    expect(execFileMock.mock.lastCall?.slice(0, 2)).toEqual([
+      "security",
+      ["find-generic-password", "-s", service, "-w"],
+    ]);
+    expect(execFileMock).toHaveBeenCalledTimes(6);
+    expect(diagnostics.message).toContain(`macOS Keychain service ${service} or`);
+  });
+
+  it("uses the default macOS Keychain service when scoped configDir is ~/.claude and env is unset", async () => {
+    setProcessPlatform("darwin");
+    delete process.env.CLAUDE_CONFIG_DIR;
+    delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+    mockExecSequence([CLI_VERSION, CLI_AUTHENTICATED, { code: 44 }]);
+    readFileMock.mockRejectedValue(ENOENT_ERROR);
+
+    const diagnostics = await withClaudeConfigDir(join(homedir(), ".claude"), () =>
+      getAnthropicDiagnostics(),
+    );
+
+    expect(execFileMock.mock.lastCall?.slice(0, 2)).toEqual([
+      "security",
+      ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+    ]);
+    const options = execFileMock.mock.calls[1]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
+    expect(options?.env?.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(diagnostics.message).toContain("macOS Keychain service Claude Code-credentials or");
+  });
+
+  it("keeps explicit ~/.claude scoped when process.env.CLAUDE_CONFIG_DIR is already set", async () => {
+    setProcessPlatform("darwin");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(homedir(), ".claude-env"));
+    delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+    const defaultDir = join(homedir(), ".claude");
+    const expectedHash = createHash("sha256")
+      .update(defaultDir.normalize("NFC"))
+      .digest("hex")
+      .slice(0, 8);
+    mockExecSequence([CLI_VERSION, CLI_AUTHENTICATED, { code: 44 }]);
+    readFileMock.mockRejectedValue(ENOENT_ERROR);
+
+    await withClaudeConfigDir(defaultDir, () => getAnthropicDiagnostics());
+
+    expect(execFileMock.mock.lastCall?.slice(0, 2)).toEqual([
+      "security",
+      ["find-generic-password", "-s", `Claude Code-credentials-${expectedHash}`, "-w"],
+    ]);
+    const options = execFileMock.mock.calls[1]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
+    expect(options?.env?.CLAUDE_CONFIG_DIR).toBe(defaultDir);
+  });
+
+  it("deduplicates Windows case-variant CLAUDE_CONFIG_DIR keys and deletes them for default folder", async () => {
+    const customEnv = buildClaudeSubprocessEnv(
+      { PATH: "C:\\Windows", claude_config_dir: "C:\\old", Claude_Config_Dir: "C:\\older" },
+      "C:\\Users\\shawn\\.claude-work",
+      "win32",
+    );
+    expect(customEnv).toEqual({
+      PATH: "C:\\Windows",
+      CLAUDE_CONFIG_DIR: "C:\\Users\\shawn\\.claude-work",
+    });
+
+    const defaultEnv = buildClaudeSubprocessEnv(
+      { PATH: "C:\\Windows", claude_config_dir: "C:\\old", CLAUDE_CONFIG_DIR: "C:\\older" },
+      null,
+      "win32",
+    );
+    expect(defaultEnv).toEqual({ PATH: "C:\\Windows" });
+
+    // End-to-end through withClaudeConfigDir on win32 with a lowercase env key.
+    setProcessPlatform("win32");
+    delete process.env.CLAUDE_CONFIG_DIR;
+    vi.stubEnv("claude_config_dir", "C:\\Users\\shawn\\.claude-old");
+    mockExecSequence([CLI_VERSION, cliQuotaStatus(20, 30)]);
+
+    await withClaudeConfigDir("C:\\Users\\shawn\\.claude-work", () => getAnthropicDiagnostics());
+
+    const options = execFileMock.mock.calls[1]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
+    const matchingKeys = Object.keys(options?.env ?? {}).filter(
+      (key) => key.toLowerCase() === "claude_config_dir",
+    );
+    expect(matchingKeys).toEqual(["CLAUDE_CONFIG_DIR"]);
+    expect(options?.env?.CLAUDE_CONFIG_DIR).toBe("C:\\Users\\shawn\\.claude-work");
+  });
+
+  it("checks configured configDirs in hasAnthropicCredentialsConfigured when default is signed out", async () => {
+    const workDir = join(homedir(), ".claude-work");
+    execFileMock.mockImplementation((_file, args, options, callback) => {
+      const done =
+        typeof options === "function"
+          ? options
+          : (callback as
+              | ((error: Error | null, stdout: string, stderr: string) => void)
+              | undefined);
+      const env =
+        typeof options === "object" && options !== null
+          ? (options as { env?: NodeJS.ProcessEnv }).env
+          : undefined;
+      if (args?.[0] === "--version") {
+        done?.(null, "2.1.0 (Claude Code)\n", "");
+        return {} as never;
+      }
+      const authenticated = env?.CLAUDE_CONFIG_DIR === workDir;
+      done?.(null, JSON.stringify({ authenticated }), "");
+      return {} as never;
+    });
+
+    await expect(
+      hasAnthropicCredentialsConfigured({
+        useClaudeCodeCredentials: true,
+        configDirs: [undefined, workDir],
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      hasAnthropicCredentialsConfigured({
+        useClaudeCodeCredentials: true,
+        configDirs: [undefined],
+      }),
+    ).resolves.toBe(false);
+  });
+
+  it("builds clean collision-safe labels for Claude Agent config folders", () => {
+    expect(claudeAgentFolderLabels([undefined, "/home/u/.claude-2"])).toEqual([
+      "default",
+      "claude-2",
+    ]);
+    expect(claudeAgentFolderLabels(["/home/u/work/.claude", "/home/u/personal/.claude"])).toEqual([
+      "work/claude",
+      "personal/claude",
+    ]);
+    expect(
+      claudeAgentFolderLabels(["/home/u/team-a/dev/.claude", "/home/u/team-b/dev/.claude"]),
+    ).toEqual(["team-a/dev/claude", "team-b/dev/claude"]);
+    expect(claudeAgentFolderLabels(["/home/u/work/.claude", "/home/u/work/claude"])).toEqual([
+      "work/.claude",
+      "work/claude",
+    ]);
+    expect(claudeAgentFolderLabels([undefined, "/home/u/default"])).toEqual([
+      "default",
+      "u/default",
+    ]);
+  });
+
   it("falls back to Claude OAuth usage when local Claude auth omits quota windows", async () => {
     setUpCredentialsFileFallback(1);
     fetchResponseMock.mockResolvedValue(
@@ -1247,6 +1514,54 @@ describe("readAnthropicLogins", () => {
 
     await expect(readAnthropicLogins()).resolves.toStrictEqual([]);
   });
+
+  it("drops unregistered Anthropic OAuth rows while keeping registered rows and rows when list() throws", async () => {
+    const bindWith = (registered: boolean) => {
+      const integration = createFakeIntegration([
+        {
+          integrationId: "anthropic",
+          id: "cred_claude",
+          label: "default",
+          registered,
+          method: "oauth",
+          value: { type: "oauth", access: "claude-token", expires: Date.now() + 60_000 },
+        },
+      ]);
+      const unbind = bindCredentialSource(createIntegrationCredentialSource(integration as never));
+      notifyCredentialsChanged();
+      return { integration, unbind };
+    };
+
+    const unregistered = bindWith(false);
+    try {
+      await expect(readAnthropicLogins()).resolves.toStrictEqual([]);
+    } finally {
+      unregistered.unbind();
+      notifyCredentialsChanged();
+    }
+
+    const registered = bindWith(true);
+    try {
+      const logins = await readAnthropicLogins();
+      expect(logins.map((login) => [login.row.id, login.row.registered])).toEqual([
+        ["cred_claude", true],
+      ]);
+    } finally {
+      registered.unbind();
+      notifyCredentialsChanged();
+    }
+
+    const listFails = bindWith(false);
+    try {
+      listFails.integration.list.mockRejectedValueOnce(new Error("list failed"));
+      const logins = await readAnthropicLogins();
+      expect(logins.map((login) => login.row.id)).toEqual(["cred_claude"]);
+      expect(logins[0]?.row).not.toHaveProperty("registered");
+    } finally {
+      listFails.unbind();
+      notifyCredentialsChanged();
+    }
+  });
 });
 
 describe("anthropicLoginsIdentity", () => {
@@ -1329,7 +1644,7 @@ describe("Anthropic runtime credentials", () => {
       notRead: [],
     };
     const host = {
-      client: context().client,
+      listProviderIds: context().listProviderIds,
       workspaceRoot: world.root,
       locationDirectory: world.root,
       settings: () => loaded,
@@ -1337,6 +1652,73 @@ describe("Anthropic runtime credentials", () => {
     };
     return createQuotaStore({ source: (model) => loadProviderSource(host, model), file: null });
   }
+
+  it("reads credentials again when the same Claude Agent folder reports CLI quota", async () => {
+    setProcessPlatform("linux");
+    mockExecSequence([CLI_VERSION, cliQuotaStatus(10, 20), CLI_VERSION, cliQuotaStatus(60, 70)]);
+    const options = { configDirs: [join(world.root, "work")] };
+    readFileMock.mockResolvedValueOnce(keychainToken("first").stdout);
+    readFileMock.mockResolvedValueOnce(keychainToken("second").stdout);
+    const first = await anthropicLoginsIdentity([], options);
+    const second = await anthropicLoginsIdentity([], options);
+    expect(readFileMock).toHaveBeenCalledTimes(2);
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(second).not.toBe(first);
+  });
+
+  it("refreshes CLI quota after a token swap during the local probe lifetime", async () => {
+    setProcessPlatform("linux");
+    mockExecSequence([CLI_VERSION, cliQuotaStatus(10, 20), CLI_VERSION, cliQuotaStatus(60, 70)]);
+    const quota = store();
+    const model = { providerID: "claude-agent" };
+    try {
+      readFileMock.mockResolvedValue(keychainToken("first").stdout);
+      const first = await quota.refresh({ reason: "poll", model });
+      expect(first.providers[0]?.rows.map((row) => row.percentRemaining)).toEqual([90, 80]);
+      readFileMock.mockResolvedValue(keychainToken("second").stdout);
+      const next = await quota.refresh({ reason: "poll", model });
+      expect(next.providers[0]?.rows.map((row) => row.percentRemaining)).toEqual([40, 30]);
+    } finally {
+      await quota.dispose();
+    }
+  });
+
+  it("isolates unreadable Claude Agent folders and expires opaque rows with the CLI probe", async () => {
+    setProcessPlatform("linux");
+    useFakeNow();
+    readFileMock.mockRejectedValue(ENOENT_ERROR);
+    mockExecSequence([
+      CLI_VERSION,
+      cliQuotaStatus(10, 20),
+      CLI_VERSION,
+      CLI_AUTHENTICATED,
+      CLI_VERSION,
+      cliQuotaStatus(60, 70),
+    ]);
+    const quota = store();
+    const model = { providerID: "claude-agent" };
+    function select(folder: string) {
+      const settings = { configDir: join(world.root, folder) };
+      world.writeConfigFile(
+        "opencode.json",
+        JSON.stringify({ providers: { "claude-agent": { settings } } }),
+      );
+    }
+    try {
+      select("personal");
+      const first = await quota.refresh({ reason: "poll", model });
+      expect(first.providers[0]?.rows.map((row) => row.percentRemaining)).toEqual([90, 80]);
+      select("work");
+      expect((await quota.snapshot({ model, refresh: false })).providers[0]?.rows).toEqual([]);
+      select("personal");
+      vi.advanceTimersByTime(6_000);
+      const next = await quota.refresh({ reason: "poll", model });
+      expect(next.providers[0]?.rows.map((row) => row.percentRemaining)).toEqual([40, 30]);
+    } finally {
+      await quota.dispose();
+    }
+  });
 
   it("uses account B for claude-code and a different cache key from stored account A", async () => {
     mockOpenCodeLogin("account-a");

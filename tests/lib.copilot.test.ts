@@ -263,6 +263,52 @@ describe("Copilot credential sources", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("drops unregistered Copilot OAuth rows while keeping registered rows and rows when list() throws", async () => {
+    const bindWith = (registered: boolean) => {
+      const integration = createFakeIntegration([
+        {
+          integrationId: "github-copilot",
+          id: "cred_copilot",
+          label: "default",
+          registered,
+          method: "oauth",
+          value: { type: "oauth", access: "copilot-token" },
+        },
+      ]);
+      const unbind = bindCredentialSource(createIntegrationCredentialSource(integration as never));
+      notifyCredentialsChanged();
+      return { integration, unbind };
+    };
+
+    const unregistered = bindWith(false);
+    try {
+      await expect(readCopilotLogins()).resolves.toMatchObject({ oauth: [] });
+    } finally {
+      unregistered.unbind();
+      notifyCredentialsChanged();
+    }
+
+    const registered = bindWith(true);
+    try {
+      const logins = await readCopilotLogins();
+      expect(logins.oauth.map((row) => [row.id, row.registered])).toEqual([["cred_copilot", true]]);
+    } finally {
+      registered.unbind();
+      notifyCredentialsChanged();
+    }
+
+    const listFails = bindWith(false);
+    try {
+      listFails.integration.list.mockRejectedValueOnce(new Error("list failed"));
+      const logins = await readCopilotLogins();
+      expect(logins.oauth.map((row) => row.id)).toEqual(["cred_copilot"]);
+      expect(logins.oauth[0]).not.toHaveProperty("registered");
+    } finally {
+      listFails.unbind();
+      notifyCredentialsChanged();
+    }
+  });
+
   it.each([
     { token: "", tier: "pro" },
     { token: "github_pat_invalid" },
@@ -318,6 +364,38 @@ describe("Copilot OAuth internal user quota", () => {
   );
 
   it.each<[string, Record<string, unknown>, unknown]>([
+    ...[true, false].map((nested): [string, Record<string, unknown>, unknown] => [
+      `uses reported AI credits below entitlement with the ${nested ? "nested" : "top-level"} billing flag`,
+      {
+        token_based_billing: nested ? undefined : true,
+        ...snapshot({
+          ...(nested ? { token_based_billing: true } : {}),
+          entitlement: 1500,
+          remaining: 1413,
+          credits_used: 86,
+          percent_remaining: 94.2,
+        }),
+      },
+      expect.objectContaining({
+        unit: "ai_credits",
+        used: 86,
+        total: 1500,
+        authority: "provider_reported",
+        percentRemaining: 94.2,
+      }),
+    ]),
+    [
+      "keeps interaction counts without token billing",
+      {
+        token_based_billing: false,
+        ...snapshot({ entitlement: 1500, remaining: 1413, credits_used: 86 }),
+      },
+      expect.objectContaining({
+        unit: "premium_interactions",
+        used: 87,
+        authority: "locally_derived",
+      }),
+    ],
     [
       "derives an absent percentage",
       snapshot({ entitlement: 1000, remaining: 250, unlimited: false }),
@@ -349,6 +427,67 @@ describe("Copilot OAuth internal user quota", () => {
         unlimited: true,
       }),
     ],
+    [
+      "reports AI credits used on an unlimited seat when credits_used is positive",
+      {
+        copilot_plan: "business",
+        ...snapshot({
+          entitlement: 0,
+          remaining: 0,
+          percent_remaining: 100,
+          unlimited: true,
+          credits_used: 2111,
+        }),
+      },
+      {
+        success: true,
+        mode: "user_quota",
+        unit: "ai_credits",
+        used: 2111,
+        authority: "provider_reported",
+        plan: "business",
+        resetTimeIso: "2026-02-01T00:00:00.000Z",
+      },
+    ],
+    [
+      "reports zero AI credits used on an unlimited seat when credits_used is 0",
+      {
+        copilot_plan: "enterprise",
+        ...snapshot({
+          entitlement: 0,
+          remaining: 0,
+          percent_remaining: 100,
+          unlimited: true,
+          credits_used: 0,
+        }),
+      },
+      {
+        success: true,
+        mode: "user_quota",
+        unit: "ai_credits",
+        used: 0,
+        authority: "provider_reported",
+        plan: "enterprise",
+        resetTimeIso: "2026-02-01T00:00:00.000Z",
+      },
+    ],
+    ...[-1, "2111", null].map((creditsUsed): [string, Record<string, unknown>, unknown] => [
+      `keeps unlimited seat as Unlimited when credits_used is ${String(creditsUsed)}`,
+      {
+        copilot_plan: "business",
+        ...snapshot({ unlimited: true, credits_used: creditsUsed }),
+      },
+      {
+        success: true,
+        mode: "user_quota",
+        unit: "premium_interactions",
+        used: 0,
+        authority: "provider_reported",
+        unlimited: true,
+        plan: "business",
+        resetTimeIso: "2026-02-01T00:00:00.000Z",
+      },
+    ]),
     [
       "does not derive a percentage from zero entitlement",
       snapshot({ entitlement: 0, remaining: 0, unlimited: false }),

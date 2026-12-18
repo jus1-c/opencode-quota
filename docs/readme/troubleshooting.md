@@ -16,6 +16,15 @@ OpenCode Quota never reads OpenCode's `auth.json`. Inside OpenCode, it asks Open
 
 `/quota_status` also shows the `opencode.db` path used for session and token history. `OPENCODE_DB` and `XDG_DATA_HOME` change it. Custom or source builds of OpenCode may use `opencode-<channel>.db`; set `OPENCODE_DB` to that file's path.
 
+## A login under a provider id OpenCode no longer has
+
+Logins stay in `opencode.db` under the provider id that was current when they were saved. When models.dev renames or removes a provider id (it did for Kimi Code in September 2026), OpenCode stops registering the old id, so it can neither use nor remove that login: `opencode auth logout` resolves ids against the providers OpenCode has. OpenCode Quota skips such a login, names its id under `auth_logins_ignored` in `/quota_status`, and asks you to sign in again. Remove the leftover row by hand:
+
+1. Close OpenCode.
+2. Read the id `/quota_status` names under `auth_logins_ignored`, and find the row with it: `sqlite3 "<path to opencode.db>" "SELECT id, integration_id, label FROM credential WHERE integration_id = '<the id>';"`
+3. Delete that row: `sqlite3 "<path to opencode.db>" "DELETE FROM credential WHERE id = '<id>';"`
+4. Open OpenCode and sign in again for that provider, so a login on its current id exists.
+
 ## Service environment
 
 The TUI, Web, and Desktop get their numbers from OpenCode's background service. The service takes `PATH` and environment variables from whatever started it first, not from the terminal you use now, and it runs in your home folder. The terminal command uses your terminal's `PATH`, environment, and current folder instead.
@@ -53,7 +62,7 @@ A file ranked higher wins. Both kinds may hold comments and trailing commas. Wit
 | Slash commands are missing                                  | Check the plugin entry above, then restart OpenCode.                                                     |
 | `/quota` shows no providers                                 | Run `/quota_status` and check provider detection and [logins](#logins).                                  |
 | Sidebar is missing                                          | Open a session: the `Quota` panel is in its sidebar. A collapsed panel opens when you click its title.   |
-| No Quota GUI in OpenCode Desktop                            | It needs OpenCode `2.2.0+` and its switch on in **Settings → Extensions → Plugins**. Web shows no plugin GUI. |
+| No Quota GUI in OpenCode Desktop                            | Use OpenCode `2.6.0+` and enable Quota in **Settings → Extensions → Plugins**. In the command palette, **Quota** opens Limits, **Quota Usage** opens Cost and Tokens, and **Quota Settings** opens Settings → Quota. Web shows chat reports only. |
 | Old `/quota` reports reach the AI after uninstalling        | The plugin filtered them out while installed. Delete those messages or start a new chat.                 |
 | `/quota_usage` is empty                                     | Start OpenCode once so it creates `opencode.db`, then use a model.                                       |
 | Pricing looks old                                           | Press `p` in the TUI's Usage tab (`/quota_usage`).                                                       |
@@ -148,9 +157,11 @@ Run `/quota_status` first. Every known provider has a section named after its id
 
 Gemini CLI works only with Gemini Code Assist Standard or Enterprise (organization) accounts. Personal Google users should use [Google AGY](providers.md#google-agy-quick-setup) instead.
 
+For [Google AGY (ACP)](providers.md#google-agy-acp), check that `agy -p /usage --output-format json` returns limits with your Google login and that the [OpenCode service](#service-environment) can find `agy`. The table covers legacy Google AGY sign-ins and Gemini CLI.
+
 | Symptom           | Google AGY                                                                | Gemini CLI |
 | ----------------- | ------------------------------------------------------------------------- | --- |
-| Companion missing | Put `@anthonyhaussman/opencode-agy-auth` before `@slkiser/opencode-quota` in `opencode.json`. | Put `opencode-gemini-auth` before `@slkiser/opencode-quota` in `opencode.json`. |
+| Companion missing | Put a build of `@anthonyhaussman/opencode-agy-auth` with `google-agy` support before `@slkiser/opencode-quota` in `opencode.json`. | Put `opencode-gemini-auth` before `@slkiser/opencode-quota` in `opencode.json`. |
 | Login missing     | Run `opencode auth login google-agy`.                                     | Run `opencode auth login google`. |
 | Project missing   | Set `OPENCODE_AGY_PROJECT_ID` or `provider.google-agy.options.projectId`. | Set `provider.google.options.projectId`, `OPENCODE_GEMINI_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`, or `GOOGLE_CLOUD_PROJECT_ID`. |
 
@@ -162,7 +173,7 @@ Gemini CLI works only with Gemini Code Assist Standard or Enterprise (organizati
 | Symptom                             | Fix |
 | ----------------------------------- | --- |
 | Config is invalid                   | Fix or remove the reported higher-priority source; an invalid source blocks fallback on purpose. |
-| Session expired                     | Sign in again at `platform.xiaomimimo.com`, copy a fresh Cookie header ([how](providers.md#xiaomi-mimo)), and update the same source. |
+| Session expired                     | Sign in again at `mimo.mi.com/platform`, copy a fresh Cookie header ([how](providers.md#xiaomi-mimo)), and update the same source. |
 
 </details>
 

@@ -58,11 +58,15 @@ export function historyCoverage(state, completed) {
     }
     return { hostExecs: hostExecs.length, answers, complete };
 }
-/** Every display call must be represented by a host exec or a completed inline catalog lookup. */
+/**
+ * Every display call must be represented by a host exec, a completed inline catalog lookup, or a
+ * Cursor-side wait that ended telling the model nothing history lacks.
+ */
 export function announcedCallsClaimed(state) {
     const claimed = new Set(state?.execs?.flatMap((exec) => exec.callId ? [exec.callId] : []));
     return (state?.announcedCalls ?? []).every((callId) => claimed.has(callId)
-        || state?.catalogCalls?.[callId] === "completed");
+        || state?.catalogCalls?.[callId] === "completed"
+        || state?.waitCalls?.[callId]?.completed === true);
 }
 export class AttemptReplaySafety {
     sessionId;
@@ -82,9 +86,10 @@ export class AttemptReplaySafety {
     /**
      * A display lifecycle frame. A started call stays a stateful barrier but
      * blocks a history rebuild only until a host exec claims it; completion of a
-     * claimed call adds nothing history lacks. The sole server-side exception is
-     * a completed inline catalog lookup: it has no execution side effect. Other
-     * server-side calls and frames without a call id cannot be rebuilt.
+     * claimed call adds nothing history lacks. The server-side exceptions have no
+     * execution side effect: a completed inline catalog lookup, and an AwaitShell
+     * that slept or timed out (`cursorWaitArgs`). Other server-side calls and frames
+     * without a call id cannot be rebuilt.
      */
     recordToolLifecycle(lifecycle) {
         if (lifecycle?.catalog && lifecycle.kind === "completed"
@@ -98,14 +103,28 @@ export class AttemptReplaySafety {
             trace(`replay: display completion of claimed callId=${lifecycle.callId} sessionId=${this.sessionId}`);
             return;
         }
+        // The wait's result reached the model, so it stays a barrier for this attempt.
+        const waits = this.state.waitCalls;
+        const wait = lifecycle && waits?.[lifecycle.callId];
+        if (waits && lifecycle?.waitArgs && lifecycle.kind === "completed" && wait
+            && !wait.completed && wait.args === lifecycle.waitArgs) {
+            waits[lifecycle.callId] = { args: wait.args, completed: true };
+            trace(`recovery: cursor-wait-completed callId=${lifecycle.callId} sessionId=${this.sessionId}`);
+            this.mark("display-tool-lifecycle", true);
+            return;
+        }
         if (lifecycle?.kind === "started" && !claimed) {
-            if (this.state.catalogCalls?.[lifecycle.callId]) {
+            if (this.state.catalogCalls?.[lifecycle.callId] || this.state.waitCalls?.[lifecycle.callId]) {
                 this.mark("display-tool-lifecycle", false);
                 return;
             }
             if (lifecycle.catalog) {
                 this.state.catalogCalls ??= Object.create(null);
                 this.state.catalogCalls[lifecycle.callId] = "started";
+            }
+            if (lifecycle.waitArgs) {
+                this.state.waitCalls ??= Object.create(null);
+                this.state.waitCalls[lifecycle.callId] = { args: lifecycle.waitArgs };
             }
             const announced = this.state.announcedCalls ??= [];
             if (!announced.includes(lifecycle.callId))
@@ -208,6 +227,76 @@ function inlineCatalog(topLevel, completed) {
         && success.some(field => field.fn === 1)
         && !success.some(field => field.fn === 2 && field.bytes?.length);
 }
+// Cursor CLI 2026.10.22 `agent.v1`: ToolCall.await_tool_call #42 is AwaitToolCall {args #1,
+// result #2}. AwaitArgs {task_id #1, block_until_ms #2 (uint32), regex #3}. AwaitResult
+// {complete #1, still_running #2, error #3, success #4}; the CLI renders only success and error.
+// AwaitSuccess {complete #1, still_running #2}. AwaitTaskStillRunning {task_id #1, runtime_ms #2,
+// output_file_path #3, output_length #4, regex_requested #5, regex_match #6, wake_reason #7}.
+// AwaitTaskComplete {#1–#6 likewise, exit_code #7, wake_reason #8}.
+const AWAIT_ARGS = { 1: 2, 2: 0, 3: 2 };
+/** A timed-out wait: no `regex_match` #6 and no `wake_reason` #7. */
+const AWAIT_STILL_RUNNING = { 1: 2, 2: 0, 3: 2, 4: 0, 5: 0 };
+/** Only fields `spec` names (field number to wire type), each at most once. */
+function onlyFields(bytes, spec) {
+    const fields = bytes && readAllFieldsStrict(bytes);
+    return fields && fields.every(field => spec[field.fn] === field.wt)
+        && new Set(fields.map(field => field.fn)).size === fields.length ? fields : undefined;
+}
+/** The bytes of a message whose only field is the length-delimited `fn`. */
+function soleField(bytes, fn) {
+    const fields = bytes && readAllFieldsStrict(bytes);
+    return fields?.length === 1 && fields[0].fn === fn && fields[0].wt === 2 ? fields[0].bytes : undefined;
+}
+/**
+ * An AwaitShell Cursor ran itself whose result tells the model nothing host history lacks, from the
+ * raw lifecycle bytes: a wait on a task that timed out with the task still running, or a sleep (no
+ * task) that ran its whole `block_until_ms`. The tool call holds `await_tool_call` alone beside
+ * Cursor's call id and timestamps; a start holds its args and no result. A finished task's exit
+ * code, an error, a regex match, a wake reason, a shorter sleep and any unknown field all carry
+ * something history lacks, so they stay unaccounted for.
+ */
+function cursorWait(topLevel, completed) {
+    const update = nestedFields(topLevel, 1).find(field => field.fn === (completed ? 3 : 2));
+    const lifecycle = update?.bytes && readAllFieldsStrict(update.bytes);
+    const call = lifecycle && lifecycle.find(field => field.fn === 2);
+    const toolFields = call?.bytes && readAllFieldsStrict(call.bytes);
+    if (!toolFields || !optionalField(toolFields, 57, 2)
+        || !optionalField(toolFields, 59, 0) || !optionalField(toolFields, 60, 0))
+        return;
+    const variants = toolFields.filter(field => ![57, 59, 60].includes(field.fn));
+    if (variants.length !== 1 || variants[0].fn !== 42 || variants[0].wt !== 2)
+        return;
+    const wait = onlyFields(variants[0].bytes, { 1: 2, 2: 2 });
+    const args = onlyFields(wait?.find(field => field.fn === 1)?.bytes, AWAIT_ARGS);
+    if (!wait || !args)
+        return;
+    const task = args.find(field => field.fn === 1)?.bytes;
+    const blockUntil = args.find(field => field.fn === 2)?.varint;
+    const sleep = args.length === 1 && !!blockUntil;
+    if ((!sleep && !task?.length) || (blockUntil !== undefined && blockUntil > 0xffffffffn))
+        return;
+    // Retain the validated arguments across start and completion, independent of field order.
+    const key = JSON.stringify(args.sort((a, b) => a.fn - b.fn).map(field => [field.fn, field.bytes ? Buffer.from(field.bytes).toString("base64") : field.varint?.toString()]));
+    const result = wait.find(field => field.fn === 2)?.bytes;
+    if (!completed)
+        return result === undefined ? { waitArgs: key } : undefined;
+    const success = soleField(result, 4);
+    const outcome = success && readAllFieldsStrict(success);
+    if (outcome?.length !== 1 || outcome[0].wt !== 2)
+        return;
+    if (!sleep) {
+        const variant = outcome[0];
+        const fields = variant.fn === 2 ? onlyFields(variant.bytes, AWAIT_STILL_RUNNING)
+            : variant.fn === 1 ? onlyFields(variant.bytes, { ...AWAIT_STILL_RUNNING, 6: 2, 7: 0, 8: 0 })
+                : undefined;
+        const resultTask = fields?.find(field => field.fn === 1)?.bytes;
+        if (!task || !resultTask || !Buffer.from(task).equals(resultTask))
+            return;
+        return variant.fn === 1 ? { finalWaitArgs: key } : { waitArgs: key };
+    }
+    const slept = outcome[0].fn === 1 ? onlyFields(outcome[0].bytes, { 2: 0 }) : undefined;
+    return slept?.length === 1 && slept[0].varint === blockUntil ? { waitArgs: key } : undefined;
+}
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 // Cursor's echo of an injection carries, besides text #1 and message_id #2, a
 // flag and two timestamps (#24–#26, varints) in a recorded 2026 frame; the
@@ -242,15 +331,18 @@ function appendedEcho(topLevel) {
 // Field numbers follow Cursor CLI 2026.09.28 `agent.v1`; the extracted
 // agent.proto lags the live server.
 // `InteractionUpdate` oneof members this client recognizes. Besides the
-// declared ones: `thinking_completed` #5 (duration), `token_delta` #8 (count),
+// declared ones: `token_delta` #8 (count),
 // `tool_call_delta` #15 (argument stream, like `partial_tool_call` #7),
 // `context_injection_state` #23 (status of a client injection, which Cursor
 // CLI only shows for queued steers), `routed_model` #24 (display name) and
-// `tool_requests_listed` #27 (count) carry no output and no state. Other
+// `tool_requests_listed` #27 (count) carry no output and no state. Cursor's
+// in-turn summary of an input over the model's window (`summary` #9,
+// `summary_started` #10, `summary_completed` #11) changes the conversation only
+// through a later checkpoint; a replay without one summarizes again. Other
 // members stay barriers. `user_message_appended` #6 is recognized but stateful:
 // the shipped CLI commits its pending turn and starts one from the user message.
 // An echo of this client's own injection can still be rebuilt from host history.
-const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17, 23, 24, 27]);
+const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 23, 24, 27]);
 /** `InteractionUpdate.message_started_at_ms` #25: a timestamp beside the oneof member. */
 const INTERACTION_UPDATE_STARTED_AT = 25;
 const INTERACTION_QUERY_FIELDS = new Set([2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14]);
@@ -308,6 +400,11 @@ function validInteractionUpdateWire(topLevel, decoded) {
     const update = fields.length === 1 ? fields[0] : undefined;
     if (!update || update.wt !== 2 || !INTERACTION_UPDATE_FIELDS.has(update.fn))
         return false;
+    if (update.fn === 5) {
+        // A duplicate or non-boolean flag must not turn reasoning into text.
+        const completion = onlyFields(update.bytes, { 1: 0, 2: 0 });
+        return !!completion && completion.every(field => field.fn !== 2 || field.varint === 0n || field.varint === 1n);
+    }
     if (update.fn === 6) {
         const appended = update.bytes ? readAllFieldsStrict(update.bytes) : undefined;
         return !!decoded.user_message_appended && appended?.length === 1
@@ -387,11 +484,13 @@ export function analyzeReplayFrame(payload, decoded) {
     const completed = decoded.interactionUpdate?.tool_call_completed;
     if (started || completed) {
         const callId = (started ?? completed)?.call_id;
+        const catalog = !malformed && inlineCatalog(topLevel, !!completed);
+        const wait = !malformed && !catalog ? cursorWait(topLevel, !!completed) : undefined;
         return {
             barrier: "display-tool-lifecycle",
             ...(!malformed && typeof callId === "string" && callId.length > 0
                 ? { toolLifecycle: { kind: started ? "started" : "completed", callId,
-                        ...(inlineCatalog(topLevel, !!completed) ? { catalog: true } : {}),
+                        ...(catalog ? { catalog: true } : wait),
                     } }
                 : {}),
         };

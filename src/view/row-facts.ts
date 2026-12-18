@@ -36,7 +36,7 @@ export type Place = {
    * "58%" in the bare style. "usedWord": "58%", but "42% used", which bare would read as left.
    */
   percent: "number" | "words" | "usedWord";
-  /** Exact Codex count without the repeated unit on compact surfaces. */
+  /** Codex credit balance without the repeated unit on compact surfaces. */
   codexCredits?: "compact";
   /** Reset and pace times in this style, whatever the words (Limits: always "exact"). */
   times?: Words["reset"];
@@ -83,6 +83,10 @@ function nameOf(item: VisibleRow, group: Pick<Group, "rows">, place: Place): str
   if (place.names === "label" || !window) return item.label;
   const short = WINDOWS[window].short;
   if (place.words.rowNames === "full" || item.named) return item.label;
+  // Both ACP families have the same windows. Their full labels would lose the
+  // window suffix in the default sidebar, even when only one family is visible.
+  if (item.row.id.startsWith("google-agy-acp.gemini.")) return `Gem ${short}`;
+  if (item.row.id.startsWith("google-agy-acp.claude_gpt.")) return `C/G ${short}`;
   const shared = group.rows.some(
     (other) => other !== item && other.row.window && WINDOWS[other.row.window].short === short,
   );
@@ -140,19 +144,22 @@ function showsPace(pace: Pace, shown: Place["pace"]): boolean {
 export function rowFacts(item: VisibleRow, group: Pick<Group, "rows">, place: Place): RowFacts {
   const { row } = item;
   const { words, nowMs } = place;
-  const name = nameOf(item, group, place);
-  const percent = row.percentRemaining;
+  // Zen's monthly budget measures dollars spent against a cap, not request availability.
+  const budget =
+    row.id === "opencode.monthly" && row.type === "budget" && row.used && row.limit
+      ? `${amountText(row.used)} / ${amountText(row.limit).replace(/\.00$/u, "")}`
+      : undefined;
+  const name = budget && !item.named ? "Budget" : nameOf(item, group, place);
+  // Compact surfaces reserve only a few cells for a percent and may append "left".
+  const percent = budget && place.names === "words" ? undefined : row.percentRemaining;
   if (percent === undefined) {
-    const compact =
-      place.codexCredits === "compact" &&
-      row.id === "openai.codex_credits" &&
-      row.type === "balance" &&
-      row.text === undefined &&
-      row.amount?.unit.kind === "count" &&
-      row.amount.unit.unit === "credit"
-        ? amountText({ ...row.amount, unit: { kind: "count", unit: "unit" } })
-        : undefined;
-    return { id: row.id, name, value: compact ?? rowValueText(row), reset: "", shortReset: "" };
+    return {
+      id: row.id,
+      name,
+      value: budget ?? rowValueText(row, place.codexCredits),
+      reset: "",
+      shortReset: "",
+    };
   }
   const withWord =
     place.percent === "words" || (place.percent === "usedWord" && words.percent === "used");
@@ -179,7 +186,7 @@ export function rowFacts(item: VisibleRow, group: Pick<Group, "rows">, place: Pl
     name,
     percent,
     ...(level ? { paceLevel: level } : {}),
-    value: percentText(words, percent, withWord),
+    value: budget ?? percentText(words, percent, withWord),
     reset,
     shortReset: resetIn("short"),
     ...(amountPair ? { amountPair } : {}),

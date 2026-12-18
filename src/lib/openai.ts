@@ -5,6 +5,7 @@
  * https://chatgpt.com/backend-api/wham/usage
  */
 
+import type { CodexCliAuth } from "./codex-cli-auth.js";
 import { sanitizeDisplayText } from "./display-sanitize.js";
 import type { FixedWindowProjectionEvidence } from "./entries.js";
 import { clampPercent } from "./format-utils.js";
@@ -33,10 +34,12 @@ interface OpenAIUsageResponse {
 }
 
 interface JwtPayload {
+  exp?: number;
+  chatgpt_account_id?: string;
   "https://api.openai.com/auth"?: { chatgpt_account_id?: string };
 }
 
-function parseJwtPayload(token: string): JwtPayload | null {
+export function parseJwtPayload(token: string): JwtPayload | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   try {
@@ -44,6 +47,29 @@ function parseJwtPayload(token: string): JwtPayload | null {
   } catch {
     return null;
   }
+}
+
+/** An absent account may be compared as unknown. Malformed or conflicting evidence may not. */
+export function chatgptAccountId(
+  claims: JwtPayload | null,
+  ...stored: unknown[]
+): string | undefined | null {
+  let id: string | undefined;
+  for (const value of [
+    claims?.chatgpt_account_id,
+    claims?.["https://api.openai.com/auth"]?.chatgpt_account_id,
+    ...stored,
+  ]) {
+    if (value === undefined || value === null || value === "") continue;
+    if (typeof value !== "string" || !/^[!-~]+$/u.test(value) || (id !== undefined && value !== id))
+      return null;
+    id = value;
+  }
+  return id;
+}
+
+export function isTokenSharingLogin(row: CredentialRow): boolean {
+  return row.value.type === "oauth" && row.value.methodID === "chatgpt-token-sharing";
 }
 
 type OpenAIWindowKind = "hourly" | "weekly" | "monthly";
@@ -59,6 +85,7 @@ type OpenAIWindows = Partial<Record<OpenAIWindowKind | "codeReview", OpenAIWindo
 const WINDOW_KIND_BY_DURATION: Readonly<Record<number, OpenAIWindowKind>> = {
   18000: "hourly",
   604800: "weekly",
+  2592000: "monthly",
   2628000: "monthly",
 };
 
@@ -180,15 +207,19 @@ export function resolveOpenAIOAuth(row: CredentialRow): ResolvedOpenAIOAuth {
 
   const jwt = parseJwtPayload(accessToken);
   const storedAccountId = login.fields.accountId;
+  const accountId = isTokenSharingLogin(row)
+    ? chatgptAccountId(jwt, storedAccountId, login.fields.account_id)
+    : (jwt?.["https://api.openai.com/auth"]?.chatgpt_account_id ??
+      (typeof storedAccountId === "string" ? storedAccountId : undefined));
+  if (accountId === null)
+    return { state: "failed", sourceKey, error: "Cannot verify the ChatGPT account." };
   return {
     state: "configured",
     sourceKey,
     accessToken,
     refreshToken: login.refreshToken,
     expiresAt: login.expiresAt,
-    accountId:
-      jwt?.["https://api.openai.com/auth"]?.chatgpt_account_id ??
-      (typeof storedAccountId === "string" ? storedAccountId : undefined),
+    accountId,
   };
 }
 
@@ -198,10 +229,12 @@ export function resolveOpenAIOAuth(row: CredentialRow): ResolvedOpenAIOAuth {
  */
 export async function readOpenAIAuthCached(): Promise<ResolvedOpenAIOAuth> {
   const rows = activeCredentialRows(
-    await readActiveCredentialRowsCached({
-      maxAgeMs: OPENAI_AUTH_CACHE_MAX_AGE_MS,
-      integrationIds: OPENAI_AUTH_SOURCE_KEYS,
-    }),
+    (
+      await readActiveCredentialRowsCached({
+        maxAgeMs: OPENAI_AUTH_CACHE_MAX_AGE_MS,
+        integrationIds: OPENAI_AUTH_SOURCE_KEYS,
+      })
+    ).filter((row) => row.registered !== false),
   );
   for (const sourceKey of OPENAI_AUTH_SOURCE_KEYS) {
     const row = rows.find((active) => active.integrationId === sourceKey);
@@ -216,7 +249,9 @@ export type OpenAILogin = { row: CredentialRow; oauth?: OpenAIOAuthLogin };
 
 /** Every stored OpenAI login, OAuth and API key; a failed one stays so it shows as an error. */
 export async function readOpenAILogins(): Promise<OpenAILogin[]> {
-  const rows = await readCredentialRows(OPENAI_AUTH_SOURCE_KEYS, { methods: ["oauth", "key"] });
+  const rows = (
+    await readCredentialRows(OPENAI_AUTH_SOURCE_KEYS, { methods: ["oauth", "key"] })
+  ).filter((row) => row.registered !== false);
   return rows.map((row) => {
     if (row.value.type === "api") return { row };
     const oauth = resolveOpenAIOAuth(row);
@@ -230,7 +265,14 @@ export async function readOpenAILogins(): Promise<OpenAILogin[]> {
  */
 export async function openaiLoginsIdentity(
   logins: readonly OpenAILogin[],
+  codexCli?: CodexCliAuth,
 ): Promise<ResolvedAuthIdentity | null> {
+  const cliQualifiers =
+    codexCli?.state === "configured"
+      ? ["codex-cli", codexCli.location, codexCli.accountId ?? "", codexCli.accessToken]
+      : codexCli
+        ? ["codex-cli", codexCli.location, codexCli.state]
+        : undefined;
   return loginListIdentity(
     "openai",
     await Promise.all(
@@ -245,7 +287,12 @@ export async function openaiLoginsIdentity(
           : { kind: "stable-id" as const, value: `connection:${row.id}` };
         return {
           row,
-          identity: await deriveResolvedAuthIdentity({ providerId: "openai", principal }),
+          identity: await deriveResolvedAuthIdentity({
+            providerId: "openai",
+            principal,
+            // Bind only the sharing row to the CLI credential, even when it has no account id.
+            ...(cliQualifiers && isTokenSharingLogin(row) ? { qualifiers: cliQualifiers } : {}),
+          }),
         };
       }),
     ),
@@ -285,7 +332,8 @@ function parseUsageResponse(data: OpenAIUsageResponse): OpenAIResult {
       windows[parsed.kind] = parsed.value;
     } else if (
       existing.percentRemaining !== parsed.value.percentRemaining ||
-      existing.resetTimeIso !== parsed.value.resetTimeIso
+      existing.resetTimeIso !== parsed.value.resetTimeIso ||
+      existing.fixedWindow?.startedAtIso !== parsed.value.fixedWindow?.startedAtIso
     ) {
       delete windows[parsed.kind];
       conflictingKinds.add(parsed.kind);

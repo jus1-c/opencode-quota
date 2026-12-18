@@ -9,6 +9,7 @@
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import type { ErrorFacts } from "../core/errors.js";
+import { parseCalendarDate } from "./calendar-date.js";
 import { sanitizeDisplaySnippet, sanitizeSingleLineDisplaySnippet } from "./display-sanitize.js";
 import { errorWords, failureFacts, RequestFailedError, requestJson, thrownFacts } from "./http.js";
 import { finiteNumber } from "./json-guards.js";
@@ -193,6 +194,7 @@ interface CopilotInternalUserResponse {
       quota_remaining?: number;
       percent_remaining?: number;
       credits_used?: number;
+      token_based_billing?: boolean;
       unlimited?: boolean;
     };
   };
@@ -452,7 +454,7 @@ function selectActiveCopilotLogin(rows: readonly CredentialRow[]): {
   login: OAuthLogin | null;
   keyName: CopilotAuthKeyName | null;
 } {
-  const active = activeCredentialRows(rows);
+  const active = activeCredentialRows(rows.filter((row) => row.registered !== false));
   for (const keyName of COPILOT_AUTH_KEYS) {
     const row = active.find((candidate) => candidate.integrationId === keyName);
     const login = row ? copilotOAuthLogin(row) : null;
@@ -468,7 +470,9 @@ export type CopilotLogins = { pat: CopilotPatReadResult; oauth: CredentialRow[] 
 export async function readCopilotLogins(): Promise<CopilotLogins> {
   return {
     pat: readQuotaConfigWithMeta(),
-    oauth: await readCredentialRows(COPILOT_AUTH_KEYS, { methods: ["oauth"] }),
+    oauth: (await readCredentialRows(COPILOT_AUTH_KEYS, { methods: ["oauth"] })).filter(
+      (row) => row.registered !== false,
+    ),
   };
 }
 
@@ -955,6 +959,8 @@ function toLegacyResult(
 
 function normalizeResetTime(value: unknown): string | undefined {
   if (typeof value !== "string" || !value.trim()) return undefined;
+  const isoDate = /^(\d{4}-\d{2}-\d{2})/.exec(value.trim())?.[1];
+  if (isoDate && !parseCalendarDate(isoDate)) return undefined;
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined;
 }
@@ -971,6 +977,20 @@ function parseCopilotInternalUser(
   );
   const snapshot = response.quota_snapshots?.premium_interactions;
   if (snapshot?.unlimited === true) {
+    // Copilot Business/Enterprise seats can be marked unlimited while still reporting
+    // cumulative AI credit usage; show credits used instead of "Unlimited" when present.
+    const creditsUsed = finiteNumber(snapshot.credits_used);
+    if (creditsUsed !== undefined && creditsUsed >= 0) {
+      return {
+        success: true,
+        mode: "user_quota",
+        unit: "ai_credits",
+        used: creditsUsed === 0 ? 0 : creditsUsed,
+        authority: "provider_reported",
+        plan,
+        resetTimeIso,
+      };
+    }
     return {
       success: true,
       mode: "user_quota",
@@ -990,16 +1010,19 @@ function parseCopilotInternalUser(
     reportedPercent !== undefined && reportedPercent >= 0 && reportedPercent <= 100
       ? reportedPercent
       : undefined;
-  const tokenBasedBilling = response.token_based_billing === true;
+  const tokenBasedBilling =
+    response.token_based_billing === true || snapshot?.token_based_billing === true;
+  const creditsUsed = finiteNumber(snapshot?.credits_used);
+  const hasCreditsUsed = tokenBasedBilling && creditsUsed !== undefined && creditsUsed >= 0;
 
   if (entitlement !== undefined && entitlement > 0 && remaining !== undefined) {
     if (remaining >= 0 && remaining <= entitlement) {
       return {
         success: true,
         mode: "user_quota",
-        unit: "premium_interactions",
-        used: entitlement - remaining,
-        authority: "locally_derived",
+        unit: hasCreditsUsed ? "ai_credits" : "premium_interactions",
+        used: hasCreditsUsed ? creditsUsed : entitlement - remaining,
+        authority: hasCreditsUsed ? "provider_reported" : "locally_derived",
         total: entitlement,
         // An invalid reported percentage is dropped, not replaced by a derived one.
         percentRemaining:
@@ -1014,8 +1037,6 @@ function parseCopilotInternalUser(
     // Token-based billing reports a negative remaining once usage goes over the
     // entitlement, alongside a provider-reported clamp in [0, 100].
     if (tokenBasedBilling && remaining < 0 && validReportedPercent !== undefined) {
-      const creditsUsed = finiteNumber(snapshot?.credits_used);
-      const hasCreditsUsed = creditsUsed !== undefined && creditsUsed >= 0;
       return {
         success: true,
         mode: "user_quota",

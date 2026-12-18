@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import type { GuiQuota } from "../src/client/gui-bridge.js";
 import type { QuotaSnapshot } from "../src/core/types.js";
-import type { GuiQuota } from "../src/gui/bridge.js";
 import { en } from "../src/gui/i18n.js";
 import {
   changedSettings,
   type Control,
   controlFor,
+  desktopSettingsIndex,
+  desktopMatches,
   editorKeys,
   fileOnlyKeys,
   PROVIDER_KEYS,
@@ -20,9 +22,10 @@ import {
   TUI_ONLY,
   typedNumber,
 } from "../src/gui/settings-model.js";
-import { createSettingsPageState } from "../src/gui/settings-page.js";
-import { settingsFromValues, surfaceSettings } from "../src/gui/surface-settings.js";
+import { surfaceSettings } from "../src/gui/surface-settings.js";
 import type { QuotaRpcSaveSettingsInput, QuotaRpcSettingsOutput } from "../src/rpc.js";
+import { createSettingsPageState } from "../src/rune/settings-state.js";
+import { settingsFromValues } from "../src/settings/display.js";
 import {
   checkSetting,
   clientSettings,
@@ -603,5 +606,54 @@ describe("the Settings page's state", () => {
     expect(state.draft()).toBe(draft);
     expect(draft.value("toast.seconds")).toBe(12);
     expect(draft.value("words.percent")).toBe("bare");
+  });
+});
+
+describe("Desktop Settings search", () => {
+  const index = desktopSettingsIndex(
+    RULES,
+    {
+      providers: [
+        { id: "openai", label: "OpenAI" },
+        { id: "cursor", label: "Cursor" },
+        { id: "anthropic", label: "Anthropic" },
+      ],
+      custom: [{ id: "gw", label: "Gateway", enabled: false, request: null, fingerprint: "fp" }],
+    },
+    (key) => en[key as keyof typeof en] ?? key,
+  );
+  const search = (query: string) => desktopMatches(index, query);
+
+  it("keeps a nested provider hit with its switch and omits unrelated siblings", () => {
+    const codex = search("providers.openai.codexCliSource");
+    expect([...codex.ids]).toEqual(["providers.openai.codexCliSource", "provider.openai"]);
+    expect(codex.count).toBe(1);
+    expect(search("OpenAI Codex CLI").ids.has("providers.openai.codexCliSource")).toBe(true);
+    const cursor = search("Cursor Pro+");
+    expect([...cursor.ids]).toEqual(["providers.cursor.plan", "provider.cursor"]);
+    expect(search("cursor").ids.has("providers.cursor.billingCycleStartDay")).toBe(true);
+    expect(search("anthropic").ids.has("provider.anthropic")).toBe(true);
+    expect(search("gateway").ids.has("custom.gw")).toBe(true);
+  });
+
+  it("searches translated choices, aliases, descriptions, presets, and config paths", () => {
+    const prices = "providers.pricing.refreshConnectedProviders";
+    expect([...search("connected prices").ids][0]).toBe(prices);
+    expect([...search(prices).ids]).toEqual([prices]);
+    expect(search("Sidebar runsout").ids.has("sidebar.runsOut")).toBe(true);
+    expect(search("Checking downloaded list").ids.has("providers.pricing.source")).toBe(true);
+    expect(search("grey").ids.has("preset.colors")).toBe(true);
+    expect(search("cache-age").ids.has("system.telemetry")).toBe(true);
+    expect(search("sidebar.names").ids.has("editor.sidebar")).toBe(true);
+  });
+
+  it("filters file-only and OpenCode settings and drops empty sections", () => {
+    expect([...search("system.exportPath").ids]).toEqual(["system.exportPath"]);
+    expect(search("theme mode").ids.has("opencode.theme")).toBe(true);
+    const panel = search("opencode.panel");
+    expect(panel.sections[0].id).toBe("opencode");
+    expect([...panel.ids].filter((id) => id.startsWith("opencode."))).toEqual(["opencode.panel"]);
+    expect(search("  ").sections).toEqual(SECTIONS);
+    expect(search("zzzxyzzy")).toEqual({ count: 0, ids: new Set(), sections: [] });
   });
 });

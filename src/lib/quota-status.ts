@@ -42,6 +42,7 @@ import {
   type SettingRule,
   THEME_COLOR_NAMES,
 } from "../settings/schema.js";
+import { isExternalProviderId } from "../settings/shared.js";
 import { formatShare, formatTokens } from "../view/format.js";
 import { COUNT_LABELS } from "./accounting-format.js";
 import {
@@ -49,7 +50,7 @@ import {
   NO_QUOTA_DATA_HINT,
   NO_WINDOW_DATA_HINT,
 } from "./alibaba.js";
-import { API_KEY_VENDORS } from "./api-key-resolver.js";
+import { API_KEY_VENDORS, IGNORED_LOGIN_NOTE } from "./api-key-resolver.js";
 import { COPILOT_AUTH_KEYS } from "./copilot.js";
 import { CURSOR_CANONICAL_PLUGIN_PACKAGE } from "./cursor-detection.js";
 import { sanitizeSingleLineDisplayText } from "./display-sanitize.js";
@@ -365,7 +366,9 @@ function currentModelText(
 
 /** Known provider ids joined, and how many others there were. */
 function providerIdsText(ids: readonly string[]): string {
-  const known = ids.filter((id) => SETTINGS_PROVIDER_IDS.includes(id));
+  const known = ids.filter(
+    (id) => SETTINGS_PROVIDER_IDS.includes(id) || id === "external" || isExternalProviderId(id),
+  );
   const others = ids.length - known.length;
   const text = joinOrNone(known);
   return others > 0 ? `${text} (+${countText(others, "unknown id", "unknown ids")})` : text;
@@ -629,7 +632,7 @@ function settingsSection(
 }
 
 function providerIdText(id: string): string {
-  return PROVIDER_IDS.has(id) ? id : "(other provider)";
+  return PROVIDER_IDS.has(id) || isExternalProviderId(id) ? id : "(other provider)";
 }
 
 function providerListSection(availability: readonly ProviderAvailability[]): ReportSection {
@@ -765,6 +768,7 @@ function rowIdText(
   customs: ReadonlyMap<string, number>,
 ): string {
   const [providerId = "", ...keyParts] = row.id.split(".");
+  if (isExternalProviderId(providerId)) return `external row ${parts(row.id)}`;
   if (!PROVIDER_IDS.has(providerId)) return "(other row)";
   const patterns = PROVIDER_ROW_KEYS[providerId as CanonicalQuotaProviderId].map((key) =>
     key.split("."),
@@ -935,6 +939,16 @@ const pathList: DebugRule = (value, context) =>
     .map((path) => pathOrEnv(path, context))
     .join(" | ");
 
+/**
+ * Integration ids joined by " | ", for logins skipped because OpenCode no longer registers them:
+ * an id this plugin does not know shows as a placeholder, like the credential-source failures.
+ */
+const integrationIdList: DebugRule = (value) =>
+  value
+    .split(" | ")
+    .map((id) => (OPENCODE_PROVIDER_IDS.has(id) ? id : "(other integration)"))
+    .join(" | ");
+
 /** Where an API key came from: `env:NAME`, a config file name, or a path. */
 const keySource: DebugRule = (value, context) =>
   KEY_FILE_SOURCES.has(value) ? value : pathOrEnv(value, context);
@@ -1003,6 +1017,8 @@ const API_KEY_DETAILS: DebugRules = {
   ...each(pathList, "api_key_checked_paths", "api_key_credential_database_paths"),
   auth_state: oneOf("none", "configured", "invalid"),
   auth_error: present,
+  auth_logins_ignored: integrationIdList,
+  auth_login_note: oneOf(IGNORED_LOGIN_NOTE),
 };
 const GOOGLE_DETAILS: DebugRules = {
   auth_state: oneOf("missing", "present", "invalid"),
@@ -1120,6 +1136,12 @@ const DEBUG_DETAILS = {
     auth_method: oneOf("chatgpt-token-sharing"),
     token_status: oneOf("api key", "failed", "expired", "valid"),
     token_expires_at: time,
+    // The Codex CLI sign-in a Sign in with ChatGPT login falls back to (#316). Its account id is
+    // never shown, only whether it matches the login's own.
+    codex_cli_state: oneOf("off", "configured", "missing", "unavailable"),
+    codex_cli_sign_in: oneOf("~/.codex/auth.json", "$CODEX_HOME/auth.json"),
+    codex_cli_account: oneOf("same", "different", "unknown"),
+    codex_cli_expires_at: time,
   },
   cursor: {
     plan: oneOf("Pro", "Pro Plus", "Ultra", "none"),
@@ -1140,6 +1162,7 @@ const DEBUG_DETAILS = {
   "alibaba-token-plan": ALIBABA_TOKEN_PLAN_DETAILS,
   "google-gemini-cli": GOOGLE_DETAILS,
   "google-agy": GOOGLE_DETAILS,
+  "google-agy-acp": {},
   openrouter: {},
   commandcode: {},
   zai: {},
@@ -1247,7 +1270,11 @@ function keyEnvNames(providerId: string): readonly string[] {
 export function debugDetailRules(providerId: string): { shared: DebugRules; own: DebugRules } {
   return {
     shared: { ...SETUP_DETAILS, ...(keyEnvNames(providerId).length > 0 ? API_KEY_DETAILS : {}) },
-    own: PROVIDER_IDS.has(providerId) ? DEBUG_DETAILS[providerId as CanonicalQuotaProviderId] : {},
+    own: isExternalProviderId(providerId)
+      ? { source: oneOf("invalid or unreadable file"), expired_rows: count }
+      : PROVIDER_IDS.has(providerId)
+        ? DEBUG_DETAILS[providerId as CanonicalQuotaProviderId]
+        : {},
   };
 }
 
@@ -1513,7 +1540,14 @@ function statusPayload(
       settingsPath: pathText(params.settings.path, homeDir),
       settingsFileExists: params.settings.exists,
       enabledProviders:
-        off.length === 0 ? "auto" : SETTINGS_PROVIDER_IDS.filter((id) => !off.includes(id)),
+        off.length === 0
+          ? "auto"
+          : [
+              ...SETTINGS_PROVIDER_IDS.filter((id) => !off.includes(id)),
+              ...params.providerAvailability
+                .filter((p) => p.enabled && isExternalProviderId(p.id))
+                .map((p) => p.id),
+            ],
       onlyCurrentModel: settings.words.onlyCurrentModel,
       pricingSnapshotSource: settings.providers.pricing.source,
     },

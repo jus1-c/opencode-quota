@@ -250,6 +250,18 @@ describe("view format", () => {
   });
 
   it.each([
+    { decimal: "0", expected: "0.00 credits left" },
+    { decimal: "0.000001", expected: "<0.01 credits left" },
+    { decimal: "9007199254740993.995", expected: "9,007,199,254,740,994.00 credits left" },
+  ])("formats a Codex balance of $decimal", ({ decimal, expected }) => {
+    const balance = row("openai.codex_credits", {
+      type: "balance",
+      amount: { decimal, unit: { kind: "count", unit: "credit" } },
+    });
+    expect(rowValueText(balance)).toBe(expected);
+  });
+
+  it.each([
     { text: "Claude", width: 9, expected: "Claude   " },
     { text: "OpenRouter", width: 9, expected: "OpenRout…" },
     { text: "Copilot (pro)", width: 9, expected: "Copilot… " },
@@ -420,6 +432,57 @@ describe("view text", () => {
       .flatMap((line) => line.segments)
       .find((segment) => segment.text.includes("14,350.83"));
     expect(amounts).toMatchObject({ role: "label", bold: true });
+  });
+
+  it("titles a single custom sidebar group with its own name and keeps multiple accounts distinct", () => {
+    const balance = (account: string) =>
+      row(`quota-providers.custom.${account}.balance`, {
+        account,
+        label: "Balance",
+        text: "485.40 RUB",
+      });
+    const custom = (...names: string[]) =>
+      provider("quota-providers", "Custom providers", names.map(balance));
+    const single = groups("sidebar", [custom("ProxyAPI")]);
+    expect(sidebarLines({ groups: single, ...drawn, width: 40 }).map(lineText)).toEqual([
+      "ProxyAPI",
+      " Balance  485.40 RUB",
+    ]);
+    expect(groups("sidebar", [custom("ProxyAPI", "Team")]).map((group) => group.title)).toEqual([
+      "Custom providers (ProxyAPI)",
+      "Custom providers (Team)",
+    ]);
+  });
+
+  it("keeps the custom heading when another provider has the same name", () => {
+    const custom = provider("quota-providers", "Custom providers", [
+      row("quota-providers.custom.team.balance", {
+        account: "Claude",
+        label: "Balance",
+        text: "$5.00",
+      }),
+    ]);
+    expect(groups("sidebar", [CLAUDE, custom]).map((group) => group.title)).toEqual([
+      "Claude",
+      "Custom providers (Claude)",
+    ]);
+  });
+
+  it("keeps the custom heading distinct from another provider's account title", () => {
+    const claude = provider("anthropic", "Claude", [
+      row("anthropic.weekly", { account: "Work", label: "Weekly", percentRemaining: 80 }),
+    ]);
+    const custom = provider("quota-providers", "Custom providers", [
+      row("quota-providers.custom.team.balance", {
+        account: "Claude (Work)",
+        label: "Balance",
+        text: "$5.00",
+      }),
+    ]);
+    expect(groups("sidebar", [claude, custom]).map((group) => group.title)).toEqual([
+      "Claude (Work)",
+      "Custom providers (Claude (Work))",
+    ]);
   });
 
   it("draws the expanded sidebar with bars, percents, reset times and session tokens", () => {

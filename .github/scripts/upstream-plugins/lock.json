@@ -1,20 +1,20 @@
 {
   "plugins": {
     "cursor-opencode-provider": {
-      "npmUrl": "https://www.npmjs.com/package/cursor-opencode-provider/v/0.8.7",
+      "npmUrl": "https://www.npmjs.com/package/cursor-opencode-provider/v/0.10.0",
       "packageName": "cursor-opencode-provider",
-      "publishedAt": "2026-11-09T20:40:54.077Z",
+      "publishedAt": "2026-12-13T09:31:29.361Z",
       "referenceDir": ".github/scripts/upstream-plugins/cursor-opencode-provider",
       "repo": "oakimov/cursor-opencode-provider",
-      "version": "0.8.7"
+      "version": "0.10.0"
     },
     "opencode-agy-auth": {
-      "npmUrl": "https://www.npmjs.com/package/%40anthonyhaussman/opencode-agy-auth/v/1.5.8-alpha.0",
+      "npmUrl": "https://www.npmjs.com/package/%40anthonyhaussman/opencode-agy-auth/v/1.5.29-alpha.1",
       "packageName": "@anthonyhaussman/opencode-agy-auth",
-      "publishedAt": "2026-11-13T07:31:13.146Z",
+      "publishedAt": "2026-12-11T09:40:55.723Z",
       "referenceDir": ".github/scripts/upstream-plugins/opencode-agy-auth",
       "repo": "anthonyhaussman/opencode-agy-auth",
-      "version": "1.5.8-alpha.0"
+      "version": "1.5.29-alpha.1"
     },
     "opencode-gemini-auth": {
       "npmUrl": "https://www.npmjs.com/package/opencode-gemini-auth/v/2.0.1",

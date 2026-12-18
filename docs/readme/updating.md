@@ -40,7 +40,7 @@ They keep working, for everyone. Turn them off or on with **Old command names** 
 
 ## Moving to OpenCode 2
 
-`5.0.0` and newer run only on OpenCode 2; this version needs OpenCode `2.0.26` or newer. On OpenCode 1, stay on 4.x: `"plugin": ["@slkiser/opencode-quota@4"]`.
+`5.0.0` and newer run only on OpenCode 2; this version needs OpenCode `2.0.28` or newer. On OpenCode 1, stay on 4.x: `"plugin": ["@slkiser/opencode-quota@4"]`.
 
 1. Install OpenCode 2 ([OpenCode docs](https://opencode.ai/docs/)) and start it once. On first start it copies your old `auth.json` logins into its database, `opencode.db`. It does this only once.
 2. In your OpenCode config, change the OpenCode Quota entry to `@slkiser/opencode-quota` (drop any `@4` pin), then restart OpenCode.
@@ -50,5 +50,5 @@ Your 4.x global settings convert on the first start, as in [Moving from 5.x](#mo
 
 - **Logins come only from OpenCode 2,** never from `auth.json`.
 - **Quota runs in OpenCode's background service,** with the service's `PATH` and environment. See [Service environment](troubleshooting.md#service-environment).
-- **Web gets the slash commands, but no toasts or panels.** OpenCode Desktop `2.2.0+` also gets an experimental GUI ([README](../../README.md#what-you-get)).
+- **Web gets the slash commands, but no toasts or panels.** OpenCode Desktop `2.6.0+` includes an experimental [Quota dialog](../../README.md#commands) with Limits, Cost and Tokens. Open **Settings → Quota** to edit the settings shared with the TUI.
 - **OpenCode Zen uses your OpenCode Console sign-in; OpenCode Go uses it or an API key.** See [OpenCode Go](providers.md#opencode-go) and [OpenCode Zen](providers.md#opencode-zen).

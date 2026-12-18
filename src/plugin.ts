@@ -30,14 +30,20 @@ import {
 } from "./core/usage.js";
 import { findGitWorktreeRoot } from "./lib/config-file-utils.js";
 import { sanitizeDisplayText } from "./lib/display-sanitize.js";
+import { watchExternalSources } from "./lib/external-sources.js";
 import { homeNoticeLine, listNotices } from "./lib/maintainer-home-notice.js";
-import { downloadPrices, refreshPricesIfDue } from "./lib/modelsdev-pricing.js";
+import {
+  downloadPrices,
+  refreshPricesIfDue,
+  usePricingProviders,
+} from "./lib/modelsdev-pricing.js";
 import {
   bindCredentialSource,
   createIntegrationCredentialSource,
   notifyCredentialsChanged,
 } from "./lib/opencode-auth.js";
 import { reconcileDetectedProvidersInGlobalConfig } from "./lib/opencode-config-providers.js";
+import { resolvePricingKey } from "./lib/pricing-key.js";
 import { getQuotaProviderRuntimeIds } from "./lib/provider-metadata.js";
 import { statusReport } from "./lib/quota-dialog-commands.js";
 import {
@@ -114,17 +120,6 @@ export function createQuotaServerPlugin(
     async setup(ctx) {
       const locationDirectory = ctx.location.directory;
       const projectDir = findGitWorktreeRoot(locationDirectory) ?? locationDirectory;
-      // The providers ask OpenCode which providers it has through this small client.
-      const client = {
-        config: {
-          providers: async () => ({
-            data: {
-              providers: (await ctx.provider.list()).data.map((provider) => ({ id: provider.id })),
-            },
-          }),
-        },
-      };
-
       // The server holds the settings it read last; every reader takes them from here.
       const liveSettings = await createLiveSettings({ projectDir });
       // /quota_status reports the providers it detected. The slash commands and
@@ -156,9 +151,10 @@ export function createQuotaServerPlugin(
               detectedProviderIds: detected.filter(
                 (id) =>
                   runtime.has(id) ||
-                  !getQuotaProviderRuntimeIds(id).some(
-                    (runtimeId) => runtimeId !== id && runtime.has(runtimeId),
-                  ),
+                  (id !== "google-agy-acp" &&
+                    !getQuotaProviderRuntimeIds(id).some(
+                      (runtimeId) => runtimeId !== id && runtime.has(runtimeId),
+                    )),
               ),
             });
           } catch (error) {
@@ -171,7 +167,8 @@ export function createQuotaServerPlugin(
       // The v6 quota store: last known rows, saved in the state dir, refreshed in the background.
       // Building it reads nothing; the first snapshot or refresh call loads the file.
       const sourceHost: ProviderSourceHost = {
-        client,
+        listProviderIds: async () =>
+          (await ctx.provider.list()).data.map((provider) => provider.id),
         workspaceRoot: projectDir,
         locationDirectory,
         settings: liveSettings.current,
@@ -246,7 +243,10 @@ export function createQuotaServerPlugin(
             return undefined;
           },
         );
-        const [report, providers] = await Promise.all([usageReport(query), openCodeProviders]);
+        const [report, providers] = await Promise.all([
+          usageReport(query, Date.now(), { directory: locationDirectory }),
+          openCodeProviders,
+        ]);
         return providers ? withProviderNames(report, providers) : report;
       };
 
@@ -332,6 +332,10 @@ export function createQuotaServerPlugin(
         })();
       };
       const unsubscribeStore = store.subscribe(announce);
+      const stopSources = watchExternalSources(
+        () => liveSettings.current().settings.providers.off,
+        store.externalSourcesChanged,
+      );
 
       // New settings (saved here, or settings.jsonc edited by hand, by an agent or by another
       // OpenCode process) can change the providers, who each one is signed in as, the words and
@@ -504,6 +508,19 @@ export function createQuotaServerPlugin(
       const unbindCredentialSource = bindCredentialSource(
         createIntegrationCredentialSource(ctx.integration),
       );
+      const unbindPricingProviders = usePricingProviders(async () => {
+        const [providers, models] = await withTimeout(
+          Promise.all([ctx.provider.list(), ctx.model.list()]),
+          PROVIDER_NAMES_TIMEOUT_MS,
+          "reading pricing providers timed out",
+        );
+        return {
+          providerIds: providers.data.map(({ id }) => id),
+          missingModels: models.data.some(
+            (model) => !resolvePricingKey({ providerID: model.providerID, modelID: model.id }).ok,
+          ),
+        };
+      });
       // A login added, changed or switched in OpenCode drops cached logins and failed-login
       // entries, so the next read asks OpenCode again, and makes the store check who each
       // provider is signed in as. If the subscription fails, cached logins stay until they
@@ -536,9 +553,11 @@ export function createQuotaServerPlugin(
       return async () => {
         credentialEvents.abort();
         settingsWatch.close();
+        stopSources();
         unsubscribeStore();
         publisher.dispose();
         await store.dispose();
+        unbindPricingProviders();
         unbindCredentialSource();
         liveSettings.dispose();
       };

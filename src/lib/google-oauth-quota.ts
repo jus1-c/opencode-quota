@@ -117,10 +117,11 @@ export async function readGoogleLogins(
   },
   directory: string,
 ): Promise<GoogleLogins> {
-  const [rows, configuredProjectId] = await Promise.all([
+  const [rawRows, configuredProjectId] = await Promise.all([
     readCredentialRows(flavor.authKeys, { methods: ["oauth"] }),
     resolveGoogleConfiguredProjectId(flavor, directory),
   ]);
+  const rows = rawRows.filter((row) => row.registered !== false);
   const antigravityLogins = await findAntigravityGoogleLogins(rows);
   return {
     rows: rows.filter(
@@ -192,7 +193,7 @@ export function inspectGoogleAuthPresence<Key extends GoogleAuthSourceKey>(
   flavor: GoogleAuthFlavor<Key>,
   logins: GoogleLogins,
 ): GoogleAuthPresence<Key> {
-  const active = activeCredentialRows(logins.rows);
+  const active = activeCredentialRows(logins.rows.filter((row) => row.registered !== false));
   const activeLogin = (key: Key) => {
     const row = active.find((candidate) => candidate.integrationId === key);
     return row ? readOAuthLogin(row) : null;
@@ -305,6 +306,8 @@ async function refreshAccessToken(
   const { failure } = reply;
   if (failure.kind === "timeout")
     return { error: "Token refresh timeout", facts: failureFacts(failure) };
+  if (failure.kind === "network")
+    return { error: "Token refresh failed", facts: failureFacts(failure) };
   if (failure.kind !== "http") return { error: "Token refresh failed" };
   // Google answers a refresh token or client it no longer accepts with 400.
   const facts = failureFacts(failure, failure.status === 400 ? "login_expired" : failure.code);
