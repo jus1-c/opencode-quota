@@ -10,6 +10,7 @@ import { parse } from "yaml";
 interface WorkflowStep {
   id?: string;
   name?: string;
+  if?: string;
   env?: Record<string, string>;
   uses?: string;
   run?: string;
@@ -72,18 +73,27 @@ function expectOrdered(job: WorkflowJob, names: string[]): void {
   expect(indexes).toEqual([...indexes].sort((a, b) => a - b));
 }
 
+const stepRunLines = (step: WorkflowStep): string[] =>
+  (step.run ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+/** Two steps can run on the same platform leg when both are unconditional or share an `if`. */
+const canRunTogether = (a: WorkflowStep, b: WorkflowStep): boolean =>
+  a.if === undefined || b.if === undefined || a.if === b.if;
+
 /** The one verification command runs exactly once, and none of the commands it already runs is repeated. */
 function expectSingleVerification(job: WorkflowJob, command: string, commands: string[]): void {
-  const runLines =
-    job.steps?.flatMap((step) =>
-      (step.run ?? "")
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean),
-    ) ?? [];
+  const steps = job.steps ?? [];
+  const runLines = steps.flatMap((step) => stepRunLines(step));
   expect(runLines.filter((line) => line === command)).toEqual([command]);
+  const commandStep = steps.find((step) => stepRunLines(step).includes(command));
+  const sameLegRunLines = steps
+    .filter((step) => commandStep === undefined || canRunTogether(step, commandStep))
+    .flatMap((step) => stepRunLines(step));
   for (const component of commands.flatMap((entry) => entry.split(" && "))) {
-    if (component !== command) expect(runLines).not.toContain(component);
+    if (component !== command) expect(sameLegRunLines).not.toContain(component);
   }
 }
 
