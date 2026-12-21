@@ -61,7 +61,7 @@ Une seule entrée charge le serveur et la TUI.
 
 ## Fonctionnalités
 
-- **TUI** — Un panneau latéral, une ligne d’état sous la zone de saisie, des notifications et la fenêtre `/quota`.
+- **TUI** — Un panneau latéral, une ligne d’état au-dessous ou au-dessus de la zone de saisie, des notifications et la fenêtre `/quota`.
 - **Desktop** (expérimental, OpenCode `2.6.0+`) — Consultez vos limites dans le panneau latéral, la barre de titre, la zone de saisie, la barre inférieure et les notifications. Vous pouvez aussi suivre la consommation quotidienne et modifier les paramètres.
 - **Web** — `/quota`, `/quota_usage` et `/quota_status` publient des rapports dans la conversation. L’IA ne les voit jamais.
 - **Terminal** — Consultez votre quota même quand OpenCode est fermé.
@@ -99,11 +99,13 @@ Voir [les différences entre les commandes du terminal](../troubleshooting.md#te
 
 ## Paramètres
 
-Ouvrez `/quota_settings` dans la TUI ou **Settings → Quota** dans Desktop. La commande **Quota Settings** ouvre la même page.
+Ouvrez `/quota_settings` dans la TUI ou **Settings → Quota** (**Quota Settings**) dans Rune Desktop pour personnaliser la barre latérale dépliée ou repliée, la ligne d’état et les notifications dans un aperçu à taille réelle. Faites glisser les fournisseurs, les lignes et les séparateurs de la barre latérale, testez les couleurs en direct et simulez des avertissements, un quota faible ou des erreurs.
+
+Dans la TUI, choisissez **Classic** sous **Plugin → Settings menu** pour retrouver les onglets **Layout** et **Colors**.
 
 Quota enregistre les paramètres dans `opencode-quota/settings.jsonc` du dossier de configuration d’OpenCode et conserve vos commentaires. Modifiez directement le fichier pour définir les fournisseurs personnalisés, le chemin de Claude CLI ou le chemin d’export.
 
-[Paramètres, valeurs par défaut et emplacement dans la TUI et Desktop](../configuration.md)
+Ajoutez `"---"` à `sidebar.providerOrder` pour insérer un séparateur. Pour arrondir les extrémités des barres, passez de `blocks` (bouts carrés par défaut) à `rounded-blocks` ou `rounded-shades` dans `layout.bar`. Dans le terminal, utilisez une Nerd Font ou une police adaptée à Powerline avec des glyphes arrondis. [Paramètres, valeurs par défaut et emplacement dans la TUI et Desktop](../configuration.md)
 
 ## Fournisseurs
 
@@ -170,7 +172,7 @@ Suivez un autre fournisseur via son API de quota ou une estimation locale. [Dema
 
 ### Sources externes
 
-Les plugins complémentaires, les outils de rotation de comptes et les scripts peuvent déposer un fichier JSON dans le dossier `sources/` situé à côté de `snapshot-v6.json`. OpenCode Quota affiche automatiquement le quota. Voir le [format des sources](../external-integration.md#source-format-version-1).
+Les plugins complémentaires, les outils de rotation de comptes et les scripts peuvent déposer un fichier JSON dans le dossier `sources/` situé à côté de `snapshot-v6.json`. OpenCode Quota affiche automatiquement le quota. Voir le [format des sources](../external-integration.md#publish-quota-from-a-plugin-or-tool).
 
 ## Mise à jour
 

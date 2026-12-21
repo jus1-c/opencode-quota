@@ -19,8 +19,6 @@ import {
   THEME_COLOR_NAMES,
 } from "../settings/schema.js";
 import {
-  type BarShape,
-  barParts,
   DEFAULT_WORDS,
   type DurationStyle,
   formatDuration,
@@ -92,6 +90,7 @@ export function valueAt(settings: unknown, path: string): FieldValue {
  * Providers.
  */
 export type SettingsTab =
+  | "studio"
   | "sidebar"
   | "collapsed"
   | "statusLine"
@@ -208,8 +207,7 @@ const SHOW = {
   scroll: (value) => (value ? `every ${value} s` : "off"),
   afterReply: (value) => (value === "low" ? "only when getting low" : String(value)),
   resetNotice: (value) => RESET_NOTICES[String(value)] ?? "off",
-  bar: (value) =>
-    value === "none" ? "no bars" : `${barParts(value as BarShape, 60, 5).join("")} ${value}`,
+  bar: (value) => (value === "none" ? "no bars" : String(value)),
   barWidth: (value) => (value === "fill" ? "fill the free space" : `${value} columns`),
   indent: (value) => (value === 1 ? "1 space" : `${value} spaces`),
   gap: (value) => (value === 1 ? "1 empty line" : value ? `${value} empty lines` : "nothing"),
@@ -253,6 +251,9 @@ export const FIELDS: readonly Field[] = [
   field("statusLine.home", "At the bottom of Home", SHOW.onOff, {
     note: "even when the message-box line is off",
   }),
+  field("statusLine.position", "Position", (value) =>
+    value === "above" ? "Above input" : "Below input",
+  ),
   field("statusLine.detail", "Show", SHOW.detail, { group: "What it shows" }),
   runsOutField("statusLine", "after the provider"),
   field("statusLine.width", "Width", SHOW.width, {
@@ -285,7 +286,10 @@ export const FIELDS: readonly Field[] = [
     choices: lowChoices,
   }),
   ...COLOR_FIELDS.slice(4),
-  field("layout.bar", "Bar shape", SHOW.bar, { group: "Bars" }),
+  field("layout.bar", "Bar shape", SHOW.bar, {
+    group: "Bars",
+    note: "Rounded ends need a Nerd Font or Powerline-patched font. Blocks and shades work in any font.",
+  }),
   field("layout.barWidth", "Bar width", SHOW.barWidth, {
     values: ["fill", 4, 6, 8, 10, 12],
     ...LAYOUT,
@@ -303,7 +307,7 @@ export const FIELDS: readonly Field[] = [
     values: [6, 8, 10, 12],
     ...LAYOUT,
   }),
-  field("layout.providerGap", "Between providers", SHOW.gap, { values: [0, 1], ...LAYOUT }),
+  field("layout.providerGap", "Between providers", SHOW.gap, { values: [0, 1, 2], ...LAYOUT }),
   field("layout.separator", "Separator", SHOW.separator, {
     group: "Status line",
     values: [" · ", " | ", " / ", "  "],

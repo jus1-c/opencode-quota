@@ -12,7 +12,7 @@ import type { DisplaySettings } from "../src/tui/display.js";
 import plugin from "../src/tui/index.tsx";
 import { createToasts, type ToastOptions, type TurnEnd, toastRoom } from "../src/tui/toasts.js";
 import { createFakeTuiHost, type Route, stubJsx } from "./helpers/fake-tui-host.js";
-import { THEME } from "./helpers/jsx-tree.js";
+import { findAll, type Node, THEME } from "./helpers/jsx-tree.js";
 
 const NOW = Date.parse("2026-10-10T12:00:00.000Z");
 
@@ -508,12 +508,14 @@ describe("the Toast page's preview", () => {
     vi.useFakeTimers({ now: NOW, toFake: ["Date", "setTimeout", "clearTimeout"] });
     const display = defaultSettings();
     const opencode = fakeOpenCodeToast();
+    const previewVisible = vi.fn();
     const show = vi.fn((toast: ToastOptions) => {
       opencode.show(toast);
       return drawn ? { onScreen: () => opencode.current() === toast } : undefined;
     });
     const toasts = createToasts({
       show,
+      previewVisible,
       display: () => display,
       terminalWidth: () => 120,
       quota: { snapshot: () => OK } as unknown as QuotaClient,
@@ -523,7 +525,7 @@ describe("the Toast page's preview", () => {
     const shown = () => show.mock.calls.map(([toast]) => [toast.message, toast.duration]);
     /** The message on screen, if any. */
     const onScreen = () => opencode.current()?.message;
-    return { toasts, display, opencode, shown, onScreen };
+    return { toasts, display, opencode, shown, onScreen, previewVisible };
   }
 
   /** OpenCode draws the toast; the preview's microtask runs first. */
@@ -594,11 +596,14 @@ describe("the Toast page's preview", () => {
   });
 
   it("leaves a titled toast that replaced the preview alone, and stops showing copies", async () => {
-    const { toasts, opencode, shown, onScreen } = startPreview();
+    const { toasts, opencode, shown, onScreen, previewVisible } = startPreview();
+    expect(previewVisible).not.toHaveBeenCalled();
     toasts.preview("ses_1");
     await drawn();
+    expect(previewVisible).toHaveBeenLastCalledWith(true);
     opencode.show(NOTICE);
     vi.advanceTimersByTime(1000);
+    expect(previewVisible).toHaveBeenLastCalledWith(false);
     expect(onScreen()).toBe(NOTICE.message);
     toasts.closePreview();
     expect(onScreen()).toBe(NOTICE.message);
@@ -724,6 +729,16 @@ describe("the Toast page's preview", () => {
     expect(shown()).toEqual([[MESSAGE, SECONDS]]);
   });
 
+  it("tests a toast explicitly even with automatic toasts disabled", async () => {
+    const { toasts, display, shown } = startPreview();
+    display.toast.show = false;
+    toasts.preview("ses_1", "test");
+    await drawn();
+    expect(shown()[0]?.[0]).toBe(MESSAGE);
+    expect(display.toast.show).toBe(false);
+    toasts.closePreview();
+  });
+
   it("closes the open preview when toasts are turned off", async () => {
     const { toasts, display, shown } = startPreview();
     toasts.preview("ses_1");
@@ -802,6 +817,54 @@ describe("commands of the TUI plugin", () => {
       "session.tool.success",
       "session.tool.failed",
     ]);
+  });
+
+  it("moves the line exclusively with a visible root prompt and keeps the quota window mounted", async () => {
+    stubJsx({ components: "keep" });
+    const session = { sessionID: "ses_1" };
+    const tui = startTui({ type: "session", ...session });
+    const footer = () => tui.render("prompt.footer", session) as Node;
+    const composer = () => tui.render("session.composer.top", session) as Node;
+    const below = () => footer().props.children.props;
+    const above = () =>
+      findAll(composer(), (node) => node.props?.children?.props?.above)[0]!.props.when;
+    expect(below().when).toBe(true);
+    expect(above()).toBeFalsy();
+    const settings = {
+      values: { "statusLine.position": "above" },
+      fromFile: [],
+      providers: [],
+      custom: [],
+    };
+    rpc.refresh.mockResolvedValue({ snapshot: { ...OK, settings, revision: OK.revision + 1 } });
+    tui.emit("session.step.ended", session);
+    await vi.waitFor(() => expect(below().when).toBe(false));
+    expect(above()).toBeFalsy();
+    const parent = { visible: true };
+    const on = vi.fn<(event: string, listener: () => void) => void>();
+    tui.context.renderer.root.on = on;
+    below().fallback.props.ref({ visible: true, parent });
+    const measure = on.mock.calls.at(-1)![1];
+    measure();
+    expect(above()).toBe(true);
+    await tui
+      .commands()
+      .find((command) => command.id === "quota.limits")!
+      .run();
+    const slot = composer().props.children[0];
+    expect(slot.type(slot.props).props.when).toBe(true);
+    expect(above()).toBe(true);
+    parent.visible = false;
+    measure();
+    expect(above()).toBeFalsy();
+    parent.visible = true;
+    measure();
+    tui.context.data.session.get.mockReturnValue({ parentID: "root" });
+    expect(above()).toBeFalsy();
+    tui.context.data.session.get.mockReturnValue({});
+    expect(above()).toBe(true);
+    for (const cleanup of cleanups.splice(0)) cleanup();
+    expect(above()).toBeFalsy();
   });
 
   it("registers its layers and listeners again when OpenCode mounts the app slot again", () => {

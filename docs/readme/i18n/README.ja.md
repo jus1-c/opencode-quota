@@ -61,7 +61,7 @@ OpenCode を再起動し、`/quota` と入力して上限を確認します。TU
 
 ## 主な機能
 
-- **TUI** — サイドバーのパネル、メッセージ入力欄の下のステータス行、通知、`/quota` ウィンドウ。
+- **TUI** — サイドバーのパネル、メッセージ入力欄の下または上に表示できるステータス行、通知、`/quota` ウィンドウ。
 - **Desktop** （試験提供、OpenCode `2.6.0+`）— サイドパネル、タイトルバー、入力欄、下部のバー、通知で上限を確認できます。日別の使用量の確認や設定の変更もできます。
 - **Web** — `/quota`、`/quota_usage`、`/quota_status` がチャットにレポートを投稿します。AI には表示されません。
 - **ターミナル** — OpenCode を閉じていてもクォータを確認できます。
@@ -99,11 +99,13 @@ npx @slkiser/opencode-quota@latest status
 
 ## 設定
 
-TUI では `/quota_settings`、Desktop では **Settings → Quota** を開きます。**Quota Settings** コマンドでも同じ設定ページを開けます。
+TUI では `/quota_settings`、Rune Desktop では **Settings → Quota**（**Quota Settings**）を開くと、実際の表示と同じプレビューで、サイドバーの展開・折りたたみ表示、ステータス行、通知をカスタマイズできます。サイドバーのプロバイダー、行、区切り線をドラッグして並べ替え、色の変更をその場で確認したり、警告、クォータ残量低下、エラーを再現したりできます。
+
+TUI で **Plugin → Settings menu** から **Classic** を選ぶと、従来の **Layout** タブと **Colors** タブに戻せます。
 
 Quota はコメントを残したまま、OpenCode の設定フォルダー内の `opencode-quota/settings.jsonc` に設定を保存します。カスタムプロバイダー、Claude CLI のパス、エクスポート先はファイルを直接編集して設定します。
 
-[設定、既定値、TUI と Desktop での表示場所](../configuration.md)
+`sidebar.providerOrder` に `"---"` を加えると区切り線が入ります。バーの両端を丸くするには、`layout.bar` を既定の `blocks`（角形）から `rounded-blocks` または `rounded-shades` に変更します。端末では丸みのあるグリフを含む Nerd Font または Powerline 対応のパッチを適用したフォントが必要です。 [設定、既定値、TUI と Desktop での表示場所](../configuration.md)
 
 ## プロバイダー
 
@@ -170,7 +172,7 @@ Quota はコメントを残したまま、OpenCode の設定フォルダー内�
 
 ### 外部ソース
 
-連携プラグイン、アカウント切り替えツール、スクリプトは、`snapshot-v6.json` と同じ階層にある `sources/` に JSON ファイルを保存できます。OpenCode Quota が自動的にクォータを表示します。[ソースの形式](../external-integration.md#source-format-version-1)を参照してください。
+連携プラグイン、アカウント切り替えツール、スクリプトは、`snapshot-v6.json` と同じ階層にある `sources/` に JSON ファイルを保存できます。OpenCode Quota が自動的にクォータを表示します。[ソースの形式](../external-integration.md#publish-quota-from-a-plugin-or-tool)を参照してください。
 
 ## アップデート
 

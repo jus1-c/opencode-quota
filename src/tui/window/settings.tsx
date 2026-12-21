@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 /**
  * The Settings tabs edit settings.jsonc; surfaces preview saved settings with draft changes.
- * Layout's pages are a list left of the body (`Pages`), like Usage's ranges. When a page shows,
+ * Customize opens the live studio. The keyboard index has a list left of the body (`Pages`), like Usage's ranges. When a page shows,
  * the list has the keyboard: ↑↓ change the page, → or enter go to the page's first line, and ↑
  * on that line goes back to the list.
  */
@@ -16,14 +16,21 @@ import {
 import type { JSX } from "@opentui/solid";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { QuotaSnapshot } from "../../core/types.js";
-import { searchSettings } from "../../settings/search.js";
+import { pluginSearchItem, searchSettings } from "../../settings/search.js";
 import { columnsOf } from "../../view/columns.js";
-import { fit } from "../../view/format.js";
+import { DEFAULT_WORDS, fit } from "../../view/format.js";
 import type { Surface, WindowChoice } from "../../view/select.js";
+import { barSegments } from "../../view/text.js";
 import { rpcErrorMessage } from "../client.js";
-import { type DisplayStore, isSurfaceTab, type SettingsTab } from "../display.js";
+import {
+  type DisplaySettings,
+  type DisplayStore,
+  isSurfaceTab,
+  type SettingsTab,
+} from "../display.js";
 import { KEY_LAYERS } from "../key-layers.js";
 import type { SurfaceHost } from "../sidebar.js";
+import { segmentColor } from "../theme.js";
 import type { Toasts } from "../toasts.js";
 import { type OptionLine, stepSelection, type Typed } from "./option-line.js";
 import { Rail, railRoom } from "./rail.js";
@@ -38,6 +45,8 @@ import {
   windowTitle,
 } from "./settings-page.js";
 import type { WindowHost, WindowTheme } from "./shell.js";
+import { type Interaction, resume, searchStudio, studioFor } from "./studio-model.js";
+import { createStudio } from "./studio.js";
 import {
   type SettingsEdit,
   type SurfaceEditor,
@@ -76,7 +85,7 @@ export const SETTINGS_TABS: ReadonlyArray<{
   {
     tab: "statusLine",
     title: "Status line",
-    switchTitle: "Show the quota line under the message box",
+    switchTitle: "Show the quota status line",
     watchesSidebar: false,
   },
   {
@@ -102,13 +111,14 @@ export const SETTINGS_TABS: ReadonlyArray<{
  * per place; the others are one page each.
  */
 export const SETTINGS_GROUPS: ReadonlyArray<{ title: string; pages: readonly SettingsTab[] }> = [
+  { title: "Customize", pages: ["studio"] },
   { title: "Layout", pages: ["layout", "sidebar", "collapsed", "statusLine", "toast"] },
   { title: "Colors", pages: ["colors"] },
   { title: "Providers", pages: ["providers"] },
 ];
 
 export function isSettingsTab(tab: string | undefined): tab is SettingsTab {
-  return SETTINGS_TABS.some((item) => item.tab === tab);
+  return tab === "studio" || SETTINGS_TABS.some((item) => item.tab === tab);
 }
 
 /** The pages of `tab`'s Settings tab when it has more than one, for the list left of the body. */
@@ -221,6 +231,8 @@ export function OptionRow(props: {
   /** The first line of a list has no gap above its group heading. */
   first?: boolean;
   valueWidth?: number;
+  /** Bar shape shows a sample in the draft's quota colors before the shape name. */
+  barPreview?: DisplaySettings;
   /**
    * The line's room: the title, then the value, narrow to fit it (`lineColumns`); a note that
    * doesn't fit after the value goes on a line under it.
@@ -234,6 +246,19 @@ export function OptionRow(props: {
   const arrow = () => (props.active ? fg() : props.theme.text.action.primary.selected);
   const note = () => line.note?.() ?? "";
   const columns = () => lineColumns(props.width, props.valueWidth);
+  function value(): JSX.Element {
+    const width = columns().value;
+    const display = props.barPreview;
+    if (!display || display.layout.bar === "none") return fit(line.value(), width);
+    const cells = 5;
+    const sample = barSegments(display.layout.bar, 60, cells, undefined, DEFAULT_WORDS);
+    return [
+      ...sample.map((part) => (
+        <span style={{ fg: segmentColor(props.theme, display, part) }}>{part.text}</span>
+      )),
+      fit(` ${line.value()}`, width - cells),
+    ];
+  }
   /** Where the value starts: past the 3 spaces, the title, its space and the "‹ ". */
   const valueColumn = () => 3 + columns().title + 1 + 2;
   const noteInline = () => {
@@ -279,7 +304,7 @@ export function OptionRow(props: {
           when={props.input}
           fallback={
             <Cell fg={line.tick ? noteColor(true) : fg()} onUp={props.click(props.use)}>
-              {fit(line.value(), columns().value)}
+              {value()}
             </Cell>
           }
         >
@@ -323,6 +348,8 @@ export function OptionRow(props: {
 
 export type SettingsEditor = ReturnType<typeof createSettingsEditor>;
 
+type SidebarState = { state: "idle" } | { state: "unchanged" } | { state: "hidden-by-settings" };
+
 export function createSettingsEditor(
   api: WindowHost,
   display: DisplayStore,
@@ -330,17 +357,54 @@ export function createSettingsEditor(
 ) {
   const [tab, setTabNow] = createSignal<SettingsTab>();
   const [selected, setSelected] = createSignal("");
-  // The input's placeholder comes from its line, so it follows a new label or saved name.
-  const [typing, setTyping] = createSignal<
-    Omit<Typed, "placeholder"> & { id: string; value: string }
-  >();
-  const [search, setSearch] = createSignal<{ query: string; cursor: number }>();
+  const [mode, enter] = createSignal<Interaction>({ state: "browse" });
+  const [studio, updateStudio] = createSignal(studioFor());
+  const [measured, setMeasured] = createSignal({ sidebar: 36, statusLine: 0, above: 0 });
+  const currentSurface = () => (tab() === "studio" ? studio().surface : tab());
+  const typing = () => {
+    const current = mode();
+    return current.state === "rename" ? current.input : undefined;
+  };
+  const setTyping = (input: NonNullable<ReturnType<typeof typing>> | undefined) => {
+    const current = mode();
+    const back = current.state === "rename" ? current.back : current;
+    enter(input ? { state: "rename", input, back } : back);
+  };
+  const search = () => {
+    const current = mode();
+    return current.state === "search" ? current : undefined;
+  };
+  const setSearch = (input: { query: string; cursor: number } | undefined) => {
+    const current = mode();
+    const back = current.state === "search" ? current.back : current;
+    enter(input ? { state: "search", ...input, back } : back);
+  };
+  const confirming = () => mode().state === "confirm";
+  const setConfirming = (ask: boolean) => {
+    if (ask && !confirming()) enter({ state: "confirm", back: mode() });
+    if (!ask && confirming()) enter(resume(mode()));
+  };
   const [revealed, setRevealed] = createSignal<string>();
   let searchInput: Renderable | undefined;
-  const [confirming, setConfirming] = createSignal(false);
   const [sidebars, setSidebars] = createSignal(0);
-  const [dragging, setDragging] = createSignal<string>();
-  let draggedSincePress = false;
+  const [sidebar, setSidebar] = createSignal<SidebarState>({ state: "idle" });
+
+  function toggleSidebar(): boolean {
+    try {
+      api.keymap.dispatch("session.sidebar.toggle");
+      return true;
+    } catch {
+      // Hosts without this command can still show the editing note in the sidebar.
+      return false;
+    }
+  }
+
+  function restoreSidebar(): void {
+    const restore = sidebar().state === "hidden-by-settings" && sidebars() === 0;
+    setSidebar({ state: "idle" });
+    if (restore) toggleSidebar();
+  }
+
   let lastPress = { id: "", atMs: 0 };
   /** Windows showing the Toast page: OpenCode can draw the window again before the old one goes. */
   let toastPages = 0;
@@ -349,6 +413,8 @@ export function createSettingsEditor(
   const theme = () => api.theme;
   const shown = () => display.shown();
   const server = display.server;
+  const settingsMenu = () =>
+    server.value("system.settingsMenu") === "classic" ? "classic" : "new";
   const dirty = server.dirty;
   const discard = server.discard;
 
@@ -364,7 +430,7 @@ export function createSettingsEditor(
 
   /** `run` as a click handler that skips the click OpenCode sends right after a drag. */
   const click: Click = (run) => () => {
-    if (!draggedSincePress) run();
+    if (mode().state !== "dropped" && mode().state !== "drag") run();
   };
 
   /** Two presses on the same line within 400 ms. */
@@ -377,13 +443,17 @@ export function createSettingsEditor(
 
   function firstLine(settingsTab: SettingsTab | undefined): string {
     if (settingsTab === undefined) return "";
+    if (settingsTab === "studio")
+      return studio().surface === "sidebar" || studio().surface === "collapsed"
+        ? "title"
+        : "tab:" + studio().surface;
     if (pagesOf(settingsTab)) return PAGES_ID;
     if (isSurfaceTab(settingsTab)) return SWITCH_ID;
     return pageOf(settingsTab, undefined, () => {}).options[0]?.id ?? "";
   }
 
-  /** Reads the file settings each time a Settings tab shows. */
-  async function loadServer(settingsTab: SettingsTab): Promise<void> {
+  /** Read settings before the first menu choice, or refresh the page already on screen. */
+  async function loadServer(settingsTab?: SettingsTab): Promise<boolean> {
     try {
       await server.load();
     } catch (error) {
@@ -392,13 +462,25 @@ export function createSettingsEditor(
         title: "Quota settings not loaded",
         message: rpcErrorMessage(error),
       });
-      return;
+      return false;
     }
-    if (tab() === settingsTab && selected() === "") setSelected(firstLine(settingsTab));
+    if (settingsTab && tab() === settingsTab && selected() === "")
+      setSelected(firstLine(settingsTab));
+    return server.saved() !== undefined;
   }
 
   function Button(props: { label: string; primary?: boolean; run: () => void }): JSX.Element {
     const { text, background } = theme();
+    if (tab() === "studio")
+      return (
+        <text
+          fg={props.primary ? text.action.primary.selected : text.muted}
+          selectable={false}
+          onMouseUp={click(props.run)}
+        >
+          {props.label}
+        </text>
+      );
     return (
       <box
         paddingLeft={2}
@@ -449,7 +531,11 @@ export function createSettingsEditor(
       const current = surface();
       return current === undefined || shown()[current].show;
     };
-    const sidebarHidden = () => info().watchesSidebar && sidebars() === 0;
+    const sidebarHidden = () =>
+      props.tab !== "studio" &&
+      info().watchesSidebar &&
+      sidebars() === 0 &&
+      sidebar().state !== "hidden-by-settings";
     const active = () => selected() === SWITCH_ID;
     return (
       <Show when={surface() || sidebarHidden()}>
@@ -487,7 +573,7 @@ export function createSettingsEditor(
               <Button
                 label="Show sidebar"
                 run={() => {
-                  api.keymap.dispatch("session.sidebar.toggle");
+                  toggleSidebar();
                   setTimeout(props.refocus, 50);
                 }}
               />
@@ -505,6 +591,7 @@ export function createSettingsEditor(
   function Body(props: {
     tab: SettingsTab;
     showPage: (tab: SettingsTab) => void;
+    close?: () => void;
     host: SurfaceHost;
     sessionID: string;
     box: () => BoxRenderable | undefined;
@@ -514,14 +601,47 @@ export function createSettingsEditor(
     /** The window's clock, so the tree's reset times count down. */
     nowMs: number;
   }): JSX.Element {
-    /** The box with only the tree lines, so the drag math counts lines from its top. */
-    let list: BoxRenderable | undefined;
-    let dragId: string | undefined;
+    const customizing = () => props.tab === "studio";
+    const toastOpen = () =>
+      props.tab === "toast" || (customizing() && studio().surface === "toast");
     const snapshot = () => props.host.quota.snapshot(props.sessionID);
     const page = createMemo(() => pageOf(props.tab, snapshot(), () => props.box()?.focus()));
     const surface = () => page().surface;
     const options = () => page().options;
     const lines = createMemo(() => page().tree(props.nowMs));
+    const designer = createMemo(() =>
+      customizing()
+        ? createStudio({
+            api,
+            display,
+            studio,
+            update: updateStudio,
+            mode,
+            enter,
+            select: setSelected,
+            selected,
+            page: (key) => pageOf(key, snapshot(), () => props.box()?.focus()),
+            snapshot,
+            scroll: props.scroll,
+            width: () => props.width,
+            measured,
+            now: () => props.nowMs,
+            testToast: () => toasts.preview(props.sessionID, "test"),
+            commands: () => (
+              <Buttons
+                tab={props.tab}
+                host={props.host}
+                sessionID={props.sessionID}
+                box={props.box}
+                close={props.close ?? (() => {})}
+              />
+            ),
+            double: isDoubleClick,
+            type: (id, typed: Typed) => setTyping({ id, value: "", ...typed }),
+            input: (width, placeholder) => <TypingInput width={width} placeholder={placeholder} />,
+          })
+        : undefined,
+    );
     const selectedOption = () => options().find((line) => line.id === selected());
     const selectedLine = () => lines().find((line) => lineKey(line.id) === selected());
 
@@ -536,6 +656,7 @@ export function createSettingsEditor(
      * they show the page above or below.
      */
     function select(delta: number): void {
+      if (customizing()) return designer()?.step(delta);
       if (selected() === PAGES_ID) {
         stepPage(delta);
         return;
@@ -547,12 +668,14 @@ export function createSettingsEditor(
     }
 
     function move(delta: number): void {
+      if (customizing()) return designer()?.move(delta);
       const line = selectedLine();
       if (line) editSurface((current) => current.move(line.id, delta));
     }
 
     /** e or a double-click: type a color, or rename a row. */
     function startTyping(): void {
+      if (customizing()) return designer()?.type();
       const option = selectedOption();
       if (option?.typed) {
         setTyping({ id: option.id, value: "", ...option.typed });
@@ -598,6 +721,7 @@ export function createSettingsEditor(
      * value, or show/hide a line.
      */
     function activate(): void {
+      if (customizing()) return designer()?.activate();
       if (selected() === PAGES_ID) toFirstLine();
       else useLine(selected());
     }
@@ -609,52 +733,35 @@ export function createSettingsEditor(
 
     /** ←/→ change the selected line's value; → in the page list goes to the page's lines. */
     function sideways(delta: number): void {
+      if (customizing()) return designer()?.sideways(delta);
       if (selected() === PAGES_ID) {
         if (delta > 0) toFirstLine();
       } else page().step(selected(), delta);
     }
 
-    /** A provider moves with all its rows; a row moves only among its own provider's rows. */
-    function onDrag(event: MouseEvent): void {
-      const current = surface();
-      const id = dragId;
-      if (!current || !id || !list || typing()) return;
-      draggedSincePress = true;
-      setDragging(id);
-      // Dragging onto the top or bottom line of a list that scrolls moves it one line.
-      const scroll = props.scroll();
-      if (scroll && event.y <= scroll.y) scroll.scrollBy(-1);
-      else if (scroll && event.y >= scroll.y + scroll.height - 1) scroll.scrollBy(1);
-      // list.y already includes the scroll offset, so this counts lines from the first line.
-      const pointer = event.y - list.y;
-      display.edit(surfaceEditor(current, snapshot()).drag(id, pointer));
-    }
-
-    // On the Toast page the real toast stays open until another toast replaces it, and shows
-    // again after every change of what it shows. Another page or tab, or closing the window,
-    // closes it (`toasts.ts`).
+    // Only the legacy list auto-previews. Studio starts a host toast on explicit request.
     createEffect(
       on(
         () => {
-          return props.tab === "toast" && JSON.stringify(shown().toast);
+          if (props.tab !== "toast") return false;
+          const { toast, layout, words, colors } = shown();
+          return JSON.stringify({ toast, layout, words, colors });
         },
-        (key) => {
-          if (key) toasts.preview(props.sessionID);
+        (key, previous) => {
+          // A menu-only update must not restart the preview as Classic leaves the screen.
+          if (key && key !== previous) toasts.preview(props.sessionID);
         },
       ),
     );
     createEffect(
-      on(
-        () => props.tab === "toast",
-        (onToastPage) => {
-          if (!onToastPage) return;
-          toastPages += 1;
-          onCleanup(() => {
-            toastPages -= 1;
-            if (toastPages === 0) toasts.closePreview();
-          });
-        },
-      ),
+      on(toastOpen, (onToastPage) => {
+        if (!onToastPage) return;
+        toastPages += 1;
+        onCleanup(() => {
+          toastPages -= 1;
+          if (toastPages === 0) toasts.closePreview();
+        });
+      }),
     );
     // Keep the selected line in view when the list is taller than its room.
     createEffect(
@@ -671,6 +778,14 @@ export function createSettingsEditor(
       commands: [
         { bind: "up", title: "Previous line", group: KEYS, run: () => select(-1) },
         { bind: "down", title: "Next line", group: KEYS, run: () => select(1) },
+        ...["x", "delete"].map((bind) => ({
+          bind,
+          title: "Hide selection",
+          group: KEYS,
+          run: () => (customizing() ? designer()?.remove() : false),
+        })),
+        { bind: "shift+left", title: "Move left", group: KEYS, run: () => move(-1) },
+        { bind: "shift+right", title: "Move right", group: KEYS, run: () => move(1) },
         { bind: "shift+up", title: "Move up", group: KEYS, run: () => move(-1) },
         { bind: "shift+down", title: "Move down", group: KEYS, run: () => move(1) },
         { bind: "alt+up", title: "Move up", group: KEYS, run: () => move(-1) },
@@ -684,7 +799,7 @@ export function createSettingsEditor(
           bind: "ctrl+r",
           title: "Reset this tab or page",
           group: KEYS,
-          run: () => page().reset(),
+          run: () => (customizing() ? resetPage(server, studio().surface) : page().reset()),
         },
       ],
     }));
@@ -725,14 +840,10 @@ export function createSettingsEditor(
       const { id, providerId, row } = line();
       const key = lineKey(id);
       const active = () => selected() === key;
-      // Dragging a provider carries its rows, so they light up with it.
-      const lit = () => active() || dragging() === id || (row && dragging() === providerId);
+      const lit = active;
       const { text } = theme();
       const fg = () =>
         lit() ? text.action.primary.focused : line().muted ? text.muted : text.base;
-      /** Tree lines show which provider a row belongs to: ├ for a middle row, └ for the last. */
-      const branch = () => (!row ? "" : line().last ? "  └ " : "  ├ ");
-      /** Rows sit 4 columns further right, so their names get 4 fewer; the details line up. */
       const labelWidth = row ? 24 : 28;
       return (
         <box
@@ -742,16 +853,12 @@ export function createSettingsEditor(
           onMouseDown={(event: MouseEvent) => {
             if (event.button !== 0 || typing()) return;
             setSelected(key);
-            dragId = id;
             if (row && isDoubleClick(key)) startTyping();
           }}
         >
-          <Cell fg={text.muted}>{` ${branch()}`}</Cell>
-          <Cell fg={lit() ? fg() : text.action.primary.selected}>
-            {api.renderer.useMouse === false ? "" : "⠿ "}
-          </Cell>
+          <Cell fg={text.muted}>{row ? "     " : " "}</Cell>
           <Cell fg={fg()} onUp={click(() => editSurface((current) => current.toggleHidden(id)))}>
-            {line().hidden ? "[ ] " : "[x] "}
+            {line().hidden ? "Show  " : "Hide  "}
           </Cell>
           <Show
             when={typing()?.id === key}
@@ -786,6 +893,9 @@ export function createSettingsEditor(
 
     return (
       <box flexDirection="column" width={props.width}>
+        <Show when={designer()}>
+          {(current: () => ReturnType<typeof createStudio>) => current().View()}
+        </Show>
         <For each={options()}>
           {(line: OptionLine, index: () => number) => (
             <OptionRow
@@ -793,6 +903,7 @@ export function createSettingsEditor(
               theme={theme()}
               active={selected() === line.id}
               first={index() === 0}
+              barPreview={line.id === "layout.bar" ? shown() : undefined}
               width={props.width}
               click={click}
               press={(event) => {
@@ -820,17 +931,7 @@ export function createSettingsEditor(
         <Show when={options().length > 0 && lines().length > 0}>
           <box height={1} />
         </Show>
-        <box
-          ref={(element: BoxRenderable) => {
-            list = element;
-          }}
-          flexDirection="column"
-          onMouseDrag={onDrag}
-          onMouseDragEnd={() => setDragging(undefined)}
-          onMouseUp={() => {
-            dragId = undefined;
-          }}
-        >
+        <box flexDirection="column">
           <For each={lines().map((line) => line.id)}>
             {(id: string) => (
               <Show when={lines().find((line) => line.id === id)}>
@@ -875,17 +976,7 @@ export function createSettingsEditor(
           props.nowMs,
         ),
       );
-      for (const line of props.switches) {
-        items.push({
-          tab: "system",
-          section: "Plugin",
-          title: line.title,
-          description: line.note?.(),
-          key: line.id,
-          id: line.id,
-          value: line.value(),
-        });
-      }
+      items.push(...props.switches.map(pluginSearchItem));
       return items;
     });
     const query = createMemo(() => search()?.query ?? "");
@@ -905,6 +996,26 @@ export function createSettingsEditor(
     }
     function jump(target = hits()[cursor()]): void {
       if (!target || !search()) return;
+      const useStudio =
+        settingsMenu() === "new" && target.tab !== "system" && target.tab !== "providers";
+      if (useStudio) {
+        const result = searchStudio(studio(), target.tab, target.id, props.snapshot);
+        updateStudio(result.studio);
+        props.jump({ ...target, tab: "studio" });
+        enter(result.interaction);
+        const id =
+          target.id === SWITCH_ID
+            ? result.studio.surface + ".show"
+            : target.id === "toast.layout"
+              ? "layout:" + shown().toast.layout
+              : target.id;
+        setSelected(
+          shown()[result.studio.surface].hidden.includes(target.key ?? "")
+            ? "restore:" + target.key
+            : id,
+        );
+        return;
+      }
       props.jump(target);
       if (target.tab !== "system") {
         setRevealed(target.id);
@@ -1070,7 +1181,7 @@ export function createSettingsEditor(
             <Button label="Save" primary run={() => void save()} />
             <Button label="Discard" run={discardChanges} />
           </Show>
-          <Show when={settingsTab()}>
+          <Show when={settingsTab() === "studio" ? undefined : settingsTab()}>
             {(current: () => SettingsTab) => (
               <Button label={resetLabel(current())} run={() => resetPage(server, current())} />
             )}
@@ -1085,15 +1196,15 @@ export function createSettingsEditor(
   }
 
   return {
-    /** The tree line selected on `surface`'s tab, which that surface marks. */
+    /** The keyboard list line selected on `surface`'s tab, which that surface marks. */
     marked(surface: Surface): string | undefined {
       const id = selected();
       return tab() === surface && id.startsWith("line:") ? id.slice("line:".length) : undefined;
     },
     /** Sidebar shows the panel expanded and Collapsed collapsed; undefined = as the user left it. */
     panelOpen(): boolean | undefined {
-      if (tab() === "sidebar") return true;
-      return tab() === "collapsed" ? false : undefined;
+      if (currentSurface() === "sidebar") return true;
+      return currentSurface() === "collapsed" ? false : undefined;
     },
     /** A sidebar panel mounts; the returned function unmounts it. */
     sidebarShown(): () => void {
@@ -1101,7 +1212,12 @@ export function createSettingsEditor(
       return () => setSidebars((count) => count - 1);
     },
     sidebarOnScreen: (): boolean => sidebars() > 0,
-    tabOpen: (surface: Surface): boolean => tab() === surface,
+    restoreSidebar,
+    tabOpen: (surface: Surface): boolean => currentSurface() === surface,
+    studioSurface: () => (tab() === "studio" ? studio().surface : undefined),
+    measureSurface(surface: "sidebar" | "statusLine" | "above", width: number) {
+      setMeasured((old) => (old[surface] === width ? old : { ...old, [surface]: width }));
+    },
     Search,
     canSearch,
     searching: () => search() !== undefined,
@@ -1112,31 +1228,57 @@ export function createSettingsEditor(
     stopSearch,
     /** A line takes typing, so the window's own keys rest. */
     typing: () => typing() !== undefined,
-    /** A Plugin switch's saved value (`system.exportFile`); undefined until the server answers. */
-    savedSwitch(key: string): boolean | undefined {
-      return server.saved() ? server.value(key) === true : undefined;
+    settingsMenu,
+    /** A warm menu opens synchronously. Only the first request needs to wait for a choice. */
+    initialMenuLoad: () => (server.saved() ? undefined : loadServer()),
+    /** A Plugin switch's label; undefined until the server answers. */
+    savedSwitch(key: string): string | undefined {
+      if (!server.saved()) return undefined;
+      if (key === "system.settingsMenu") return settingsMenu() === "classic" ? "Classic" : "New";
+      return server.value(key) === true ? "on" : "off";
     },
-    /** Saves a Plugin switch straight away; Plugin has no draft and no Save. */
-    saveSwitch: (key: string, on: boolean): Promise<void> => server.saveNow(key, on),
+    /** Each Plugin control has two values. Save only its next value, leaving the draft alone. */
+    saveSwitch(key: string): Promise<void> {
+      if (key === "system.settingsMenu") {
+        const next = settingsMenu() === "classic" ? "new" : "classic";
+        return server.saveNow(key, next);
+      }
+      return server.saveNow(key, server.value(key) !== true);
+    },
     /** Reads the saved settings again, for Plugin's switches. */
     loadSaved: (): Promise<void> => server.load(),
     /**
      * The window shows `next`; undefined when it closed, which drops the changes. Any tab
      * change stops typing, so the window gets its keys back.
      */
-    setTab(next: string | undefined): void {
+    setTab(next: string | undefined, refresh = true): void {
+      if (tab() === "studio" && next !== "studio") {
+        restoreSidebar();
+        toasts.closePreview();
+      }
+      // Both views can stay on Toast, but only Classic owns the automatic preview.
+      if (tab() === "toast" && next === "studio") toasts.closePreview();
       stopSearch();
       setRevealed(undefined);
-      setTyping(undefined);
+      enter({ state: "browse" });
       typingInput = undefined;
+      // The window owns this decision across tab changes and composer redraws.
+      if (next === "studio" && sidebar().state === "idle") {
+        setSidebar(
+          sidebars() > 0 && toggleSidebar()
+            ? { state: "hidden-by-settings" }
+            : { state: "unchanged" },
+        );
+      }
       if (next === undefined) {
+        updateStudio(studioFor());
         discard();
         setConfirming(false);
       }
       const settingsTab = isSettingsTab(next) ? next : undefined;
       if (settingsTab !== tab()) setSelected(firstLine(settingsTab));
       setTabNow(settingsTab);
-      if (settingsTab) void loadServer(settingsTab);
+      if (settingsTab && refresh) void loadServer(settingsTab);
     },
     /** Esc or Close: true while there are unsaved changes; the bottom bar then asks about them. */
     askBeforeClose(): boolean {
@@ -1146,7 +1288,7 @@ export function createSettingsEditor(
     },
     /** A press anywhere in the window: clicks count again after a drag, and typing goes on. */
     pressed(): void {
-      draggedSincePress = false;
+      if (mode().state === "dropped") enter({ state: "browse" });
       if (typing()) typingInput?.focus();
       if (search()) searchInput?.focus();
     },
@@ -1160,7 +1302,9 @@ export function createSettingsEditor(
       if (!isSettingsTab(windowTab)) return undefined;
       const reset = `ctrl+r ${resetLabel(windowTab).toLowerCase()}`;
       const end = `↑↓ select · tab next tab · ctrl+s save · ${reset} · esc close`;
-      if (selected() === PAGES_ID) {
+      if (windowTab === "studio")
+        return "↑↓ select · ←→ change · drag / shift+arrows move · x/del hide · e edit · ctrl+s save · esc close";
+      if ((tab() === windowTab ? selected() : firstLine(windowTab)) === PAGES_ID) {
         return `↑↓ page · → or enter the page's lines · tab next tab · ctrl+s save · ${reset} · esc close`;
       }
       if (windowTab === "layout") return `‹ › or ←/→ change · ${end}`;
@@ -1171,12 +1315,9 @@ export function createSettingsEditor(
         return `‹ › or ←/→ change · double-click a color (or e) to type your own · ${end}`;
       }
       const rowsTab = showsRows(windowTab);
-      const moving =
-        api.renderer.useMouse === false
-          ? "shift+↑↓ move"
-          : `drag ⠿ or shift+↑↓ to move${rowsTab ? " (a provider takes its rows along)" : ""}`;
+      const moving = "shift+↑↓ move";
       const naming = rowsTab ? "double-click a row (or e) to rename it" : "‹ › pick a window";
-      return `${moving} · [x] or space show/hide · ${naming} · ${end}`;
+      return `${moving} · space show/hide · ${naming} · ${end}`;
     },
     Pages,
     Header,

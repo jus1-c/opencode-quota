@@ -15,9 +15,8 @@ export type SettingRule = (
   | ({ kind: "number"; integer: boolean; nullable?: boolean; word?: string } & NumberBounds)
   /** An absolute or `~/` path without `..`; also "" or a command name when allowed. */
   | { kind: "path"; allowEmpty?: boolean; allowCommand?: boolean }
-  | {
-      kind: "providers" | "customProviders" | "strings" | "names" | "rowOrder" | "window" | "color";
-    }
+  | { kind: "strings"; dividers?: boolean }
+  | { kind: "providers" | "customProviders" | "names" | "rowOrder" | "window" | "color" }
   | { kind: "separator"; maxLength: number }
 ) & {
   default: unknown;
@@ -33,6 +32,8 @@ const above0 = (value: number) =>
 const whole = (min: number, max?: number) => ({ kind: "number", integer: true, min, max }) as const;
 const USD = { kind: "number", integer: false, above: 0, nullable: true, default: null } as const;
 
+export const SIDEBAR_DIVIDER_ID = "---";
+
 /** Every setting by its dotted key with its default, in the order a new file lists them. */
 export const SETTINGS_SCHEMA = {
   version: { ...whole(6, 6), default: 6 },
@@ -40,7 +41,7 @@ export const SETTINGS_SCHEMA = {
   "sidebar.sessionTokens": bool(true),
   "sidebar.runsOut": bool(true),
   "sidebar.hidden": { kind: "strings", default: [] },
-  "sidebar.providerOrder": { kind: "strings", default: [] },
+  "sidebar.providerOrder": { kind: "strings", dividers: true, default: [] },
   "sidebar.rowOrder": { kind: "rowOrder", default: {} },
   "sidebar.names": { kind: "names", default: {} },
   "collapsed.show": bool(true),
@@ -51,6 +52,8 @@ export const SETTINGS_SCHEMA = {
   /** A window by provider id; `ALL_PROVIDERS` ("*") for every provider without its own. */
   "collapsed.window": { kind: "window", default: {} },
   "statusLine.show": bool(true),
+  /** Terminal session prompt only. */
+  "statusLine.position": choice(["below", "above"], "below"),
   /** The TUI's: also while a sidebar panel shows quota; else only when none is on screen. */
   "statusLine.withSidebar": bool(false),
   /** Desktop's: also while the Quota tab shows in the side panel; else only when it does not. */
@@ -103,7 +106,10 @@ export const SETTINGS_SCHEMA = {
   "colors.levelBy": choice(["left", "pace"], "left"),
   "colors.warningBelow": { ...whole(0, 100), default: 50 },
   "colors.lowBelow": { ...whole(0, 100), default: 20 },
-  "layout.bar": choice(["blocks", "shades", "line", "squares", "dots", "none"], "blocks"),
+  "layout.bar": choice(
+    ["blocks", "rounded-blocks", "shades", "rounded-shades", "line", "squares", "dots", "none"],
+    "blocks",
+  ),
   /** "fill": the room the other columns leave, up to each place's most. */
   "layout.barWidth": { ...whole(1, 30), word: "fill", default: "fill" },
   /** The ┃ mark where even use would be, in every place's bars, the Limits tab's too. */
@@ -167,6 +173,8 @@ export const SETTINGS_SCHEMA = {
   "system.telemetry": bool(false),
   /** The 4.x and 5.x /tokens_* commands, each `/quota_usage` on its range. */
   "system.oldCommands": bool(true),
+  /** TUI only: "new" opens Customize; "classic" shows the old Layout and Colors tabs. */
+  "system.settingsMenu": choice(["new", "classic"], "new"),
 } as const satisfies Record<string, SettingRule>;
 
 type KindValue<CustomProvider> = {
@@ -266,8 +274,17 @@ export function checkValue(rule: SettingRule, value: unknown): { value?: unknown
         : invalid;
     case "number":
       return checkNumber(rule, value) ? { value, valid: true } : invalid;
-    case "strings":
-      return isStringList(value) ? { value, valid: true } : invalid;
+    case "strings": {
+      if (!isStringList(value)) return invalid;
+      const seen = new Set<string>();
+      const ids = value.filter((id) => {
+        if (id === SIDEBAR_DIVIDER_ID) return rule.dividers === true;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      return { value: ids, valid: true };
+    }
     case "separator":
       return typeof value === "string" && value.length <= rule.maxLength
         ? { value, valid: true }
@@ -282,7 +299,7 @@ export function checkValue(rule: SettingRule, value: unknown): { value?: unknown
     case "rowOrder":
     case "window": {
       if (!isRecord(value)) return invalid;
-      const entries = Object.entries(value);
+      const entries = Object.entries(value).filter(([id]) => id !== SIDEBAR_DIVIDER_ID);
       const valid = (item: unknown) =>
         rule.kind === "names"
           ? typeof item === "string"
@@ -291,7 +308,12 @@ export function checkValue(rule: SettingRule, value: unknown): { value?: unknown
             : item === "lowest" || isQuotaWindow(item);
       const kept = entries.filter(([, item]) => valid(item));
       return {
-        value: Object.fromEntries(kept),
+        value: Object.fromEntries(
+          kept.map(([id, item]) => [
+            id,
+            Array.isArray(item) ? item.filter((row) => row !== SIDEBAR_DIVIDER_ID) : item,
+          ]),
+        ),
         valid: kept.length === entries.length,
       };
     }

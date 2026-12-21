@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 /**
  * OpenCode Quota's TUI plugin. It draws the server's quota snapshot: the Quota panel in the
- * session sidebar, the status line under the message box (and on Home when turned on), the
+ * session sidebar, the status line above or below the message box (and on Home when turned on), the
  * toasts, and the quota window that `/quota`, `/quota_usage`, `/quota_status` and
  * `/quota_settings` open above the message box (`window/`).
  * It reads all settings through the quota RPC; plugin storage keeps only the sidebar state.
@@ -16,8 +16,9 @@
  * it is off (an open TUI's "/" list keeps them until OpenCode restarts).
  */
 import { Plugin } from "@opencode/plugin/tui";
+import type { BoxRenderable, Renderable } from "@opentui/core";
 import type { JSX } from "@opentui/solid";
-import { getOwner, type Owner, onCleanup, Show } from "solid-js";
+import { createSignal, getOwner, type Owner, onCleanup, Show } from "solid-js";
 import { OLD_USAGE_COMMANDS, parseUsageArguments, type UsageRange } from "../core/usage-ranges.js";
 import { QuotaRpc } from "../rpc.js";
 import {
@@ -131,7 +132,9 @@ const plugin = Plugin.define({
       owner: () => appOwner,
       root: () => api.renderer.root,
     });
+    const [previewOpen, setPreviewOpen] = createSignal(false);
     const toasts = createToasts({
+      previewVisible: setPreviewOpen,
       show: showToast,
       display: display.shown,
       terminalWidth: () => api.renderer.width,
@@ -144,6 +147,7 @@ const plugin = Plugin.define({
       display: display.shown,
       quota,
       editing: settings,
+      previewOpen,
     };
     const quotaWindow = createQuotaWindow(api, host, settings);
     /** `/quota_usage [range]`: the Usage tab, on the typed range or Today; a wrong range says why. */
@@ -295,16 +299,46 @@ const plugin = Plugin.define({
         );
       },
     });
+    // The composer slot survives when OpenCode replaces the prompt with a permission,
+    // form, panel or missing-location screen. Follow the actual footer, including Find,
+    // which hides a prompt ancestor without unmounting it. Dialogs only blur the prompt.
+    const [prompt, setPrompt] = createSignal<() => string | undefined>();
+    function trackPrompt(box: BoxRenderable, session: () => string | undefined) {
+      const measure = () => {
+        let visible = !box.isDestroyed && !!box.parent;
+        for (let node: Renderable | null = box; visible && node; node = node.parent) {
+          visible = node.visible;
+        }
+        setPrompt((current) => (visible ? session : current === session ? undefined : current));
+      };
+      api.renderer.root.on("layout-changed", measure);
+      onCleanup(() => {
+        api.renderer.root.off("layout-changed", measure);
+        setPrompt((current) => (current === session ? undefined : current));
+      });
+    }
     const disposePrompt = api.ui.slot({
       append: "prompt.footer",
       // Home has a message box too; Home's status line sits in its own footer instead.
       render: (props) => (
         <Show when={props.sessionID && statusLineShows(host)}>
-          <StatusLine
-            host={host}
-            sessionID={props.sessionID}
-            terminalWidth={() => api.renderer.width}
-          />
+          <Show
+            when={host.display().statusLine.position === "below"}
+            fallback={
+              <box
+                position="absolute"
+                width={0}
+                height={0}
+                ref={(box: BoxRenderable) => trackPrompt(box, () => props.sessionID)}
+              />
+            }
+          >
+            <StatusLine
+              host={host}
+              sessionID={props.sessionID}
+              terminalWidth={() => api.renderer.width}
+            />
+          </Show>
         </Show>
       ),
     });
@@ -314,7 +348,21 @@ const plugin = Plugin.define({
     });
     const disposeWindow = api.ui.slot({
       append: "session.composer.top",
-      render: (props) => <quotaWindow.Slot sessionID={props.sessionID} />,
+      render: (props) => {
+        const above = () =>
+          host.display().statusLine.position === "above" &&
+          prompt()?.() === props.sessionID &&
+          !isChildSession(props.sessionID) &&
+          statusLineShows(host);
+        return (
+          <Show when={quotaWindow.isOpen() || above()}>
+            <quotaWindow.Slot sessionID={props.sessionID} />
+            <Show when={above()}>
+              <StatusLine host={host} sessionID={props.sessionID} above />
+            </Show>
+          </Show>
+        );
+      },
     });
     return () => {
       disposeMount?.();

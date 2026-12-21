@@ -24,9 +24,12 @@ import type {
 } from "../src/rpc.js";
 import { createFileDisplay, setIn } from "../src/tui/display.js";
 import { createServerSettings } from "../src/tui/server-settings.js";
+import { SidebarPanel, type SurfaceHost } from "../src/tui/sidebar.js";
+import { StatusLine } from "../src/tui/status-line.js";
 import { createSettingsEditor } from "../src/tui/window/settings.tsx";
 import { createQuotaWindow, type QuotaWindow } from "../src/tui/window/shell.tsx";
 import type { UsageChoice } from "../src/tui/window/usage.tsx";
+import { COLOR_ROLES } from "../src/view/presets.js";
 import { providerSnapshot, quotaRow } from "./helpers/fake-answers.js";
 import { createFakeTuiHost, type FakeBox, stubJsx } from "./helpers/fake-tui-host.js";
 import {
@@ -158,10 +161,8 @@ function fakeHost(snapshot?: QuotaSnapshot, answers: Record<string, unknown> = {
       },
     }),
   );
-  const settings = createSettingsEditor(api as never, display, {
-    preview: () => {},
-    closePreview: () => {},
-  });
+  const toasts = { preview: vi.fn(), closePreview: vi.fn() };
+  const settings = createSettingsEditor(api as never, display, toasts);
   const surface = {
     theme: () => THEME,
     display: display.shown,
@@ -175,6 +176,8 @@ function fakeHost(snapshot?: QuotaSnapshot, answers: Record<string, unknown> = {
   const quotaWindow = createQuotaWindow(api as never, surface as never, settings);
   return {
     ...tui,
+    surface,
+    toasts,
     quotaWindow,
     settings,
     display,
@@ -244,6 +247,59 @@ describe("quota window shell", () => {
       { patch: { system: { telemetry: true } } },
       { patch: { system: { oldCommands: false } } },
     ]);
+  });
+
+  it("saves Settings menu immediately in both directions and keeps other edits pending", async () => {
+    const host = fakeHost();
+    stubJsx({ renderables: host });
+    host.quotaWindow.open("system");
+    await flush();
+    host.display.server.set("layout.indent", 3);
+    const tree = () => host.quotaWindow.Slot({ sessionID: "ses_1" });
+    const line = () => words(settingLine(tree(), "system.settingsMenu"));
+    expect(line().slice(0, 4)).toEqual(["Settings menu", "‹", "New", "›"]);
+    clickLine(tree(), "Settings menu");
+    await flush();
+    expect(line().slice(0, 4)).toEqual(["Settings menu", "‹", "Classic", "›"]);
+    expect(words(tree())).toContain("Layout");
+    expect(words(tree())).not.toContain("Customize");
+    host.press("window", "up");
+    host.press("window", "up");
+    host.press("window", "up");
+    host.press("window", "return");
+    await flush();
+    expect(line()).toContain("New");
+    expect(host.saveCalls).toEqual([
+      { patch: { system: { settingsMenu: "classic" } } },
+      { patch: { system: { settingsMenu: "new" } } },
+    ]);
+    expect(host.display.shown().layout.indent).toBe(3);
+    expect(host.display.server.dirty()).toBe(true);
+  });
+
+  it.each([
+    { menu: "new", tabs: ["Usage", "Limits", "Plugin", "Customize", "Providers"] },
+    { menu: "classic", tabs: ["Usage", "Limits", "Plugin", "Layout", "Colors", "Providers"] },
+  ])("shows and cycles only the $menu tabs in both directions", async ({ menu, tabs }) => {
+    const host = fakeHost();
+    stubJsx({ renderables: host });
+    host.server.values["system.settingsMenu"] = menu;
+    await host.settings.loadSaved();
+    host.quotaWindow.open("usage");
+    for (const bind of ["tab", "shift+tab"]) {
+      for (const title of bind === "tab" ? tabs : [tabs[0], ...tabs.slice(1).reverse()]) {
+        const view = draw(host.quotaWindow);
+        const labels = words(view.tree);
+        expect(labels.slice(1, labels.indexOf("esc"))).toEqual([
+          ...tabs.slice(0, 3),
+          "Settings",
+          ...tabs.slice(3),
+        ]);
+        expect(activeLabels(view.tree)).toContain(title);
+        host.press("window", bind);
+        view.dispose();
+      }
+    }
   });
 
   it("shows and copies the newest status report after closing and opening again", async () => {
@@ -592,6 +648,167 @@ function pageList(tree: unknown): Node | undefined {
   ).at(-1);
 }
 
+describe("the OpenCode sidebar while Customize is open", () => {
+  const toggle = "session.sidebar.toggle";
+
+  function start() {
+    const host = fakeHost();
+    stubJsx({ renderables: host });
+    host.display.server.receive({ values: {}, fromFile: [], providers: [], custom: [] });
+    return host;
+  }
+
+  it.each(["classic", "new"])(
+    "waits for the first %s menu before showing settings",
+    async (menu) => {
+      const host = fakeHost();
+      stubJsx({ renderables: host });
+      host.server.values["system.settingsMenu"] = menu;
+      const load = vi.spyOn(host.display.server, "load");
+      host.settings.sidebarShown();
+      host.quotaWindow.open("settings");
+      expect(host.dispatch).not.toHaveBeenCalled();
+      expect(host.settings.studioSurface()).toBeUndefined();
+      expect(host.quotaWindow.isOpen()).toBe(false);
+
+      await flush();
+      expect(load).toHaveBeenCalledTimes(1);
+      const view = draw(host.quotaWindow);
+      const labels = activeLabels(view.tree);
+      if (menu === "classic") {
+        expect(labels).toEqual(expect.arrayContaining(["Layout", "All places"]));
+        expect(words(view.tree)).not.toContain("Customize");
+        expect(host.dispatch).not.toHaveBeenCalled();
+      } else {
+        expect(labels).toContain("Customize");
+        expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(toggle);
+      }
+      view.dispose();
+    },
+  );
+
+  it("does not open a late settings response over a newer command", async () => {
+    const host = fakeHost();
+    stubJsx({ renderables: host });
+    host.settings.sidebarShown();
+    host.quotaWindow.open("settings");
+    host.quotaWindow.open("limits");
+    await flush();
+    const view = draw(host.quotaWindow);
+    expect(activeLabels(view.tree)).toContain("Limits");
+    expect(host.dispatch).not.toHaveBeenCalled();
+    view.dispose();
+  });
+
+  it("restores on leaving Customize, hides again on return and restores on Esc", async () => {
+    const host = start();
+    const hide = host.settings.sidebarShown();
+    host.quotaWindow.open("settings");
+    expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(toggle);
+    hide();
+    const first = draw(host.quotaWindow);
+    host.quotaWindow.open("providers");
+    expect(host.dispatch.mock.calls).toEqual([[toggle], [toggle]]);
+    const hideAgain = host.settings.sidebarShown();
+    first.dispose();
+    const second = draw(host.quotaWindow);
+    await flush();
+    expect(words(second.tree)).not.toContain("Sidebar hidden.");
+    host.quotaWindow.open("settings");
+    expect(host.dispatch).toHaveBeenCalledTimes(3);
+    hideAgain();
+    host.press("window", "escape");
+    second.dispose();
+    await flush();
+    expect(host.dispatch.mock.calls).toEqual([[toggle], [toggle], [toggle], [toggle]]);
+  });
+
+  it("leaves an already hidden sidebar alone and keeps the manual Show sidebar action", () => {
+    const host = start();
+    host.quotaWindow.open("settings");
+    host.quotaWindow.open("providers");
+    const view = draw(host.quotaWindow);
+    expect(words(view.tree)).toContain("Sidebar hidden.");
+    host.press("window", "escape");
+    view.dispose();
+    expect(host.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not toggle a manually reopened sidebar on close", () => {
+    const host = start();
+    const hide = host.settings.sidebarShown();
+    host.quotaWindow.open("settings");
+    hide();
+    host.settings.sidebarShown();
+    const view = draw(host.quotaWindow);
+    host.press("window", "escape");
+    view.dispose();
+    expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(toggle);
+  });
+
+  it("restores on final unmount even when the replacement mounted before cleanup", async () => {
+    const host = start();
+    const hide = host.settings.sidebarShown();
+    host.quotaWindow.open("settings");
+    hide();
+    const first = draw(host.quotaWindow);
+    const second = draw(host.quotaWindow);
+    first.dispose();
+    await flush();
+    expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(toggle);
+    second.dispose();
+    await flush();
+    expect(host.dispatch.mock.calls).toEqual([[toggle], [toggle]]);
+  });
+
+  it("keeps the fallback note and closes normally when the host rejects the command", () => {
+    const host = start();
+    host.settings.sidebarShown();
+    host.dispatch.mockImplementation(() => {
+      throw new Error("unsupported command");
+    });
+    host.quotaWindow.open("settings");
+    const view = draw(host.quotaWindow);
+    const panel = createRoot((dispose) => ({
+      dispose,
+      tree: SidebarPanel({
+        host: host.surface as unknown as SurfaceHost,
+        sessionID: "ses_1",
+        open: () => true,
+        setOpen: () => {},
+      }),
+    }));
+    expect(words(panel.tree)).toEqual(["Quota · editing in Customize"]);
+    panel.dispose();
+    host.press("window", "escape");
+    view.dispose();
+    expect(host.settings.studioSurface()).toBeUndefined();
+    expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(toggle);
+  });
+
+  it.each(["Save", "Discard"])(
+    "waits until %s closes the confirmation to restore",
+    async (action) => {
+      const host = start();
+      const hide = host.settings.sidebarShown();
+      host.quotaWindow.open("settings");
+      hide();
+      await flush();
+      host.display.server.set("sidebar.show", false);
+      const view = draw(host.quotaWindow);
+      host.press("window", "escape");
+      const confirm = draw(host.quotaWindow);
+      expect(words(confirm.tree)).toContain("Keep your changes?");
+      expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(toggle);
+      clickable(confirm.tree, action).props.onMouseUp();
+      await flush();
+      expect(host.dispatch.mock.calls).toEqual([[toggle], [toggle]]);
+      view.dispose();
+      confirm.dispose();
+    },
+  );
+});
+
 describe("quota window: the Settings tabs on the keyboard", () => {
   beforeEach(() => {
     vi.useRealTimers();
@@ -601,6 +818,8 @@ describe("quota window: the Settings tabs on the keyboard", () => {
   async function openSettings(tab: string, page?: string) {
     const tui = fakeHost();
     stubJsx({ renderables: tui });
+    tui.server.values["system.settingsMenu"] = "classic";
+    await tui.settings.loadSaved();
     tui.quotaWindow.open("settings");
     const windowTree = () => tui.quotaWindow.Slot({ sessionID: "ses_1" });
     // The tab bar shows the tabs around the current one; tab steps on to the others.
@@ -612,6 +831,35 @@ describe("quota window: the Settings tabs on the keyboard", () => {
     await vi.waitFor(() => expect(words(windowTree())).not.toContain("Loading settings…"));
     return { tui, windowTree };
   }
+
+  it.each(["new", "classic"])(
+    "routes search by the %s menu even from shared tabs",
+    async (menu) => {
+      const tui = fakeHost();
+      stubJsx({ renderables: tui });
+      tui.server.values["system.settingsMenu"] = menu;
+      await tui.settings.loadSaved();
+      tui.quotaWindow.open("providers");
+      const tree = () => tui.quotaWindow.Slot({ sessionID: "ses_1" });
+      function jump(query: string, tab: string) {
+        tree();
+        tui.press("window", "/");
+        findAll(tree(), (node) => node.type === "input")[0].props.onInput(query);
+        tree();
+        tui.press("typing", "return");
+        expect(activeLabels(tree())).toContain(tab);
+      }
+      jump("settings menu", "Plugin");
+      expect(litSettingLines(tree())).toEqual(["system.settingsMenu"]);
+      jump("colors.good", menu === "classic" ? "Colors" : "Customize");
+      jump("providers.checking.minIntervalMs", "Providers");
+      jump("sidebar.runsOut", menu === "classic" ? "Layout" : "Customize");
+      if (menu === "classic") expect(activeLabels(tree())).toContain("Sidebar");
+      jump("classic", "Plugin");
+      expect(litSettingLines(tree())).toEqual(["system.settingsMenu"]);
+      expect(tui.saveCalls).toEqual([]);
+    },
+  );
 
   it("filters across pages, moves among hits and jumps to the selected line without editing", async () => {
     const { tui, windowTree } = await openSettings("Colors");
@@ -686,7 +934,7 @@ describe("quota window: the Settings tabs on the keyboard", () => {
     },
     {
       page: "Status line",
-      toggle: "   [x] Show the quota line under the message box",
+      toggle: "   [x] Show the quota status line",
       heading: " When it shows",
       line: "Next to the sidebar",
     },
@@ -708,6 +956,28 @@ describe("quota window: the Settings tabs on the keyboard", () => {
       expect(lines[at - 1]).toBe(heading);
     },
   );
+
+  it("previews a rounded bar with the draft fill and empty colors including both caps", async () => {
+    const { tui, windowTree } = await openSettings("Layout", "All places");
+    const line = () => settingLine(windowTree(), "layout.bar");
+    tui.display.server.set("colors.good", "blue");
+    tui.display.server.set("colors.empty", "accent");
+    for (const [shape, fill] of [
+      ["rounded-blocks", "██"],
+      ["rounded-shades", "▓▓"],
+    ]) {
+      tui.display.server.set("layout.bar", shape);
+      const preview = findAll(line(), (node) => node.type === "span");
+      expect(preview.map(({ props }) => [props.children, props.style.fg])).toEqual([
+        [`\uE0B6${fill}`, "blue"],
+        ["░\uE0B4", "accent"],
+      ]);
+      expect(words(line())).toContain(`\uE0B6${fill}░\uE0B4 ${shape}`);
+    }
+    tui.display.server.set("layout.bar", "none");
+    expect(words(line())).toContain("no bars");
+    expect(findAll(line(), (node) => node.type === "span")).toEqual([]);
+  });
 
   it("closes with unsaved changes only after Save or Discard", async () => {
     const { tui, windowTree } = await openSettings("Layout", "All places");
@@ -871,7 +1141,10 @@ describe("quota window: the Settings tabs on the keyboard", () => {
   });
 
   it("takes the keyboard back after Light or dark gives it to the message box", async () => {
+    vi.useFakeTimers();
     const { tui, windowTree } = await openSettings("Colors");
+    // Let the command's own delayed focus settle before switching the theme.
+    await vi.advanceTimersByTimeAsync(50);
     const windowBox = { type: "box", props: { focusable: true } };
     const messageBox = tui.box();
     await vi.waitFor(() => expect(tui.keyboard.current).toMatchObject(windowBox));
@@ -879,9 +1152,11 @@ describe("quota window: the Settings tabs on the keyboard", () => {
     tui.dispatch.mockImplementationOnce(() => setTimeout(messageBox.focus, 1));
     clickable(settingLine(windowTree(), "themeMode"), "›").props.onMouseUp();
     expect(tui.dispatch).toHaveBeenCalledWith("theme.switch_mode");
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await vi.advanceTimersByTimeAsync(10);
     expect(tui.keyboard.current).toBe(messageBox);
-    await vi.waitFor(() => expect(tui.keyboard.current).toMatchObject(windowBox));
+    await vi.advanceTimersByTimeAsync(40);
+    expect(tui.keyboard.current).toMatchObject(windowBox);
+    vi.useRealTimers();
   });
 });
 
@@ -1230,5 +1505,421 @@ describe("quota window: the Usage tab", () => {
     expect(close).toBe("esc");
     expect(title).toMatch(/^● claude-sonnet-4-5-.*…$/u);
     expect([...title].length + " esc".length).toBeLessThanOrEqual(26);
+  });
+});
+
+describe("Customize in the mounted Settings window", () => {
+  async function openStudio(extras = false) {
+    const host = fakeHost({
+      version: 6,
+      serverId: "studio",
+      revision: 1,
+      generatedAtMs: 0,
+      resetNotices: [],
+      sessionTokens: extras ? { input: 42, output: 7, cachedInput: 0 } : undefined,
+      providers: [
+        providerSnapshot("a", "Alpha", [
+          quotaRow("a.day", { label: "Daily", window: "day", percentRemaining: 64 }),
+          quotaRow("a.week", { label: "Weekly", window: "week", percentRemaining: 20 }),
+          ...(extras
+            ? [
+                quotaRow("a.bonus", {
+                  label: "Bonus",
+                  prominence: "supplementary",
+                  percentRemaining: 99,
+                }),
+              ]
+            : []),
+        ]),
+        providerSnapshot("b", "Beta", [
+          quotaRow("b.day", {
+            label: "Daily",
+            window: extras ? "five_hour" : "day",
+            percentRemaining: extras ? 20 : 75,
+            resetsAt: extras ? new Date(Date.now() + 150 * 60000).toISOString() : undefined,
+          }),
+        ]),
+      ],
+    });
+    stubJsx({ renderables: host });
+    host.quotaWindow.open("settings");
+    await flush();
+    const tree = () => host.quotaWindow.Slot({ sessionID: "ses_1" });
+    const use = (id: string) => settingLine(tree(), id)[0].props.onMouseUp({ button: 0 });
+    const key = (bind: string) => {
+      tree();
+      host.press("tab", bind);
+    };
+    const search = (term: string) => {
+      tree();
+      host.press("window", "/");
+      findAll(tree(), (node) => node.type === "input")[0].props.onInput(term);
+      tree();
+      host.press("typing", "return");
+    };
+    function clickCanvas(text: string, column: number | "edge" = 0) {
+      const grid = findAll(
+        tree(),
+        (node) =>
+          typeof node.props?.ref === "function" &&
+          typeof node.props.width === "number" &&
+          node.props.marginTop === 1 &&
+          textLines(node).some((line) => line.includes(text)),
+      ).at(-1)!;
+      Object.assign(grid, { x: 0, y: 0 });
+      const rows = findAll(grid, (node) => typeof node.props?.onMouseDown === "function");
+      const y = rows.findIndex((row) => textLines(row).some((line) => line.includes(text)));
+      const event = { button: 0, x: column === "edge" ? grid.props.width - 1 : column + 2, y };
+      rows[y]!.props.onMouseDown(event);
+      rows[y]!.props.onMouseUp(event);
+    }
+    const focus = (id: string) => settingLine(tree(), id)[0]!.props.onMouseDown({ button: 0 });
+    return { host, tree, use, key, search, clickCanvas, focus };
+  }
+  it("opens on the production mock and flips with both title keys without writing settings", async () => {
+    const { host, tree, key } = await openStudio();
+    expect(activeLabels(tree())).toContain("Customize");
+    expect(words(tree())).toContain("▼ Quota left");
+    expect(textLines(tree()).join("")).not.toMatch(/\[x\]|├|└/u);
+    key("space");
+    expect(words(tree())).toContain("▶ Quota (2 providers)");
+    expect(host.settings.panelOpen()).toBe(false);
+    key("return");
+    expect(host.settings.panelOpen()).toBe(true);
+    expect(host.display.server.dirty()).toBe(false);
+  });
+  it("edits all 15 live role values, keeps the drawer through typing and resets to the theme", async () => {
+    const { host, tree, use, key } = await openStudio();
+    use("colors");
+    expect(COLOR_ROLES).toHaveLength(15);
+    for (const role of COLOR_ROLES) {
+      use("colors." + role);
+      expect(host.display.shown().colors[role]).toBe("text");
+    }
+    key("e");
+    expect(host.settings.typing()).toBe(true);
+    const input = findAll(tree(), (node) => node.type === "input")[0];
+    input.props.onInput("ab12cd");
+    host.press("typing", "return");
+    expect(host.display.shown().colors.arrows).toBe("#ab12cd");
+    use("themeReset");
+    for (const role of COLOR_ROLES) expect(host.display.shown().colors[role]).toBeUndefined();
+    expect(host.saveCalls).toEqual([]);
+  });
+  it("steps status pills horizontally, hides and restores the same slot, and picks a window", async () => {
+    const { host, use, key, search, clickCanvas } = await openStudio();
+    use("tab:statusLine");
+    clickCanvas("Alpha");
+    use("window:day");
+    expect(host.display.shown().statusLine.window).toEqual({ a: "day" });
+    search("statusLine.detail");
+    key("down");
+    key("down");
+    key("right");
+    expect(host.display.shown().statusLine.providerOrder).toEqual(["b", "a"]);
+    key("shift+left");
+    expect(host.display.shown().statusLine.providerOrder).toEqual(["a", "b"]);
+    key("x");
+    expect(host.display.shown().statusLine.hidden).toEqual(["a"]);
+    key("space");
+    expect(host.display.shown().statusLine.hidden).toEqual([]);
+  });
+  it("reveals toast triggers through search, flips layouts and asks before discarding", async () => {
+    const { host, tree, use, search, key } = await openStudio();
+    search("toast.afterQuestion");
+    expect(litSettingLines(tree())).toEqual(["toast.afterQuestion"]);
+    expect(host.display.server.dirty()).toBe(false);
+    key("space");
+    expect(host.display.shown().toast.afterQuestion).toBe(true);
+    use("layout:detailed");
+    expect(host.display.shown().toast.layout).toBe("detailed");
+    host.press("window", "escape");
+    expect(words(tree())).toContain("Keep your changes?");
+    host.press("confirmClose", "d");
+    expect(tree()).toBe("");
+    expect(host.saveCalls).toEqual([]);
+  });
+
+  it("never activates a button, a toggle or the panel title with horizontal arrows", async () => {
+    const { host, tree, use, key, focus } = await openStudio();
+    key("right");
+    expect(words(tree())).toContain("▼ Quota left");
+    use("sidebar.show");
+    for (const id of ["reset", "sidebar.show", "insert", "panel", "colors"]) {
+      focus(id);
+      key("left");
+      expect(host.display.shown().sidebar.show).toBe(false);
+      expect(host.display.shown().sidebar.providerOrder).toEqual([]);
+      expect(words(tree())).toContain("▼ Quota left");
+      expect(settingLine(tree(), "theme")).toHaveLength(0);
+    }
+    use("colors");
+    focus("theme");
+    key("left");
+    key("right");
+    expect(host.dispatch).not.toHaveBeenCalledWith("theme.switch");
+    use("colors.label");
+    const colors = host.display.shown().colors;
+    for (const id of ["themeReset", "preset:grey", "preset:theme colors"]) {
+      focus(id);
+      key("right");
+      expect(host.display.shown().colors).toEqual(colors);
+    }
+  });
+  it("uses an action indicator and padding instead of a single theme swatch", async () => {
+    const { tree, use } = await openStudio();
+    use("colors");
+    expect(textLines(settingLine(tree(), "theme"))).toEqual([
+      "OpenCode theme",
+      "Open theme list ▸ ",
+    ]);
+    expect(textLines(settingLine(tree(), "colors.label")).join("")).toContain("■ Row labels");
+  });
+  it("accents enabled preview switches even after the focus moves away", async () => {
+    const { tree, use, focus } = await openStudio();
+    use("panel");
+    expect(words(settingLine(tree(), "collapsed.show"))).toEqual(["Provider lines", "[─●]"]);
+    expect(activeLabels(settingLine(tree(), "collapsed.show"))).toContain("[─●]");
+    use("tab:statusLine");
+    use("overflow");
+    focus("statusLine.width");
+    expect(words(settingLine(tree(), "overflow"))).toEqual(["Overflow preview", "[─●]"]);
+    expect(activeLabels(settingLine(tree(), "overflow"))).toContain("[─●]");
+  });
+  it("only removes at the right edge after the row has a visible handle", async () => {
+    const { host, clickCanvas } = await openStudio();
+    clickCanvas("Alpha", "edge");
+    expect(host.display.shown().sidebar.hidden).toEqual([]);
+    clickCanvas("Alpha", "edge");
+    expect(host.display.shown().sidebar.hidden).toEqual(["a"]);
+  });
+  it("hides a dropped provider only within the Hidden tray, never over the inspector", async () => {
+    const { host, tree, clickCanvas } = await openStudio();
+    const dropAt = (x: number) => {
+      clickCanvas("Alpha");
+      const view = tree();
+      const studio = findAll(view, (node) => typeof node.props?.onMouseDragEnd === "function")[0]!;
+      const tray = findAll(
+        studio,
+        (node) => typeof node.props?.ref === "function" && words(node).includes("Hidden:"),
+      ).at(-1)!;
+      Object.assign(tray, { x: 5, y: 20, width: 46, height: 3 });
+      const event = { button: 0, x, y: 21 };
+      studio.props.onMouseDrag(event);
+      studio.props.onMouseDragEnd(event);
+    };
+    dropAt(65);
+    expect(host.display.shown().sidebar.hidden).toEqual([]);
+    dropAt(51);
+    expect(host.display.shown().sidebar.hidden).toEqual([]);
+    dropAt(4);
+    expect(host.display.shown().sidebar.hidden).toEqual([]);
+    dropAt(50);
+    expect(host.display.shown().sidebar.hidden).toEqual(["a"]);
+  });
+  it("previews each position at its own width and discards the draft", async () => {
+    const { host, tree, use } = await openStudio();
+    use("tab:statusLine");
+    const preview = () => {
+      const frame = findAll(tree(), (node) => node.props?.id === "quota-studio-preview")[0]!;
+      return findAll(
+        frame,
+        (node) => node.type === "text" && typeof node.props.width === "number",
+      )[0]!.props.width;
+    };
+    host.settings.measureSurface("statusLine", 25);
+    expect(preview()).toBe(25);
+    expect(words(settingLine(tree(), "statusLine.position")).join(" ")).toContain("Below input");
+    use("statusLine.position");
+    expect(host.display.shown().statusLine.position).toBe("above");
+    expect(preview()).toBeGreaterThan(25);
+    host.settings.measureSurface("above", 60);
+    host.settings.measureSurface("statusLine", 24);
+    expect(preview()).toBe(60);
+    use("statusLine.position");
+    expect(preview()).toBe(24);
+    use("statusLine.position");
+    host.press("window", "escape");
+    host.press("confirmClose", "d");
+    expect(host.display.shown().statusLine.position).toBe("below");
+    expect(host.saveCalls).toEqual([]);
+  });
+  it("allows a status mock wider than 60 cells up to the measured line and frame width", async () => {
+    const { host, tree, use } = await openStudio();
+    use("tab:statusLine");
+    const width = () => {
+      const frame = findAll(tree(), (node) => node.props?.id === "quota-studio-preview")[0]!;
+      const line = findAll(
+        frame,
+        (node) => node.type === "text" && typeof node.props.width === "number",
+      )[0]!;
+      return line.props.width;
+    };
+    host.display.server.set("statusLine.width", 70);
+    expect(width()).toBe(69); // Before the first footer measurement.
+    host.settings.measureSurface("statusLine", 100);
+    expect(width()).toBe(69); // The real footer reserves one cell.
+    host.display.server.set("statusLine.width", 100);
+    expect(width()).toBe(72); // 118 body cells minus inspector, divider, gaps and frame gutters.
+    host.settings.measureSurface("statusLine", 64);
+    expect(width()).toBe(64);
+  });
+  it("inspects extras on click, then hides with the handle or Delete", async () => {
+    const { host, tree, clickCanvas, key } = await openStudio(true);
+    clickCanvas("runs out in");
+    expect(words(tree())).toEqual(
+      expect.arrayContaining(["Runs out", "← Overview", "Applies to all places"]),
+    );
+    expect(host.display.shown().sidebar.runsOut).toBe(true);
+    clickCanvas("runs out in", "edge");
+    expect(host.display.shown().sidebar.runsOut).toBe(false);
+    clickCanvas("Session", 2);
+    expect(words(tree())).toEqual(
+      expect.arrayContaining(["Session", "← Overview", "Applies to all places"]),
+    );
+    expect(host.display.shown().sidebar.sessionTokens).toBe(true);
+    key("delete");
+    expect(host.display.shown().sidebar.sessionTokens).toBe(false);
+  });
+  it("hides a focused status provider from its handle even when inspecting runs out", async () => {
+    const { host, tree, clickCanvas, use } = await openStudio(true);
+    use("tab:statusLine");
+    host.display.server.set("statusLine.runsOut", true);
+    const status = textLines(tree()).find((line) => line.includes("runs out in"))!;
+    clickCanvas("runs out in", status.indexOf("runs out in"));
+    expect(host.display.shown().statusLine.runsOut).toBe(true);
+    clickCanvas("runs out in", "edge");
+    expect(host.display.shown().statusLine.hidden).toEqual(["b"]);
+    expect(host.display.shown().statusLine.runsOut).toBe(true);
+  });
+  it("reveals a searched status provider beyond the first page for moving and deleting", async () => {
+    const { host, tree, key, search } = await openStudio();
+    host.settings.measureSurface("statusLine", 15);
+    search("Status line Beta");
+    expect(textLines(settingLine(tree(), "line:b")).join("")).toContain("Beta");
+    key("shift+left");
+    expect(host.display.shown().statusLine.providerOrder).toEqual(["b", "a"]);
+    key("delete");
+    expect(host.display.shown().statusLine.hidden).toEqual(["b"]);
+  });
+  it("can move, rename and hide a searched supplementary row without changing summary mode", async () => {
+    const { host, tree, key, search } = await openStudio(true);
+    expect(textLines(tree()).join("")).not.toContain("Bonus");
+    search("sidebar a.bonus");
+    expect(textLines(settingLine(tree(), "line:a.bonus")).join("")).toContain("Bonus");
+    key("shift+up");
+    expect(host.display.shown().sidebar.rowOrder.a).toEqual(["a.day", "a.bonus", "a.week"]);
+    key("e");
+    findAll(tree(), (node) => node.type === "input")[0]!.props.onInput("Extra");
+    host.press("typing", "return");
+    expect(host.display.shown().sidebar.names["a.bonus"]).toBe("Extra");
+    key("x");
+    expect(host.display.shown().sidebar.hidden).toEqual(["a.bonus"]);
+    expect(host.display.shown().words.detail).toBe("summary");
+  });
+  it("removes a divider with Delete", async () => {
+    const { host, use, key } = await openStudio();
+    use("insert");
+    expect(host.display.shown().sidebar.providerOrder).toContain("---");
+    key("delete");
+    expect(host.display.shown().sidebar.providerOrder).toEqual(["a", "b"]);
+  });
+  it("waits for activation before paging a status arrow", async () => {
+    const { tree, use, key } = await openStudio();
+    use("tab:statusLine");
+    use("overflow");
+    key("down");
+    key("down");
+    key("down");
+    const page = () => textLines(settingLine(tree(), "arrows-1")).join("");
+    expect(page()).toContain("Alpha");
+    key("right");
+    expect(page()).toContain("Alpha");
+    key("return");
+    expect(page()).not.toContain("Alpha");
+    expect(page()).toContain("Beta");
+  });
+
+  it("opens a split preview and overview, then scopes the inspector to the selected element", async () => {
+    const { tree, clickCanvas, use, key } = await openStudio();
+    const frame = () => findAll(tree(), (node) => node.props?.id === "quota-studio-preview")[0]!;
+    expect(frame().props.border).toEqual(["left", "right", "bottom"]);
+    expect(textLines(tree())).toContain("╭─ Sidebar · click to edit · drag to reorder ╮");
+    expect(frame().props.width).toBe(46);
+    expect(
+      findAll(tree(), (node) => node.props?.id === "quota-studio-columns")[0].props.flexDirection,
+    ).toBe("row");
+    expect(words(tree())).toEqual(
+      expect.arrayContaining(["Quick guide", "Sidebar options", "Show [─●]"]),
+    );
+    expect(words(tree())).not.toContain("Keyboard lists");
+    expect(textLines(tree()).join("")).not.toContain("Saved while offline:");
+    expect(settingLine(tree(), "sidebar.show")).toHaveLength(1);
+    expect(settingLine(tree(), "statusLine.show")).toHaveLength(0);
+    expect(settingLine(tree(), "layout.bar")).toHaveLength(0);
+    clickCanvas("64%", 10);
+    expect(words(tree())).toEqual(
+      expect.arrayContaining(["Progress bar", "Even-use mark (┃)", "← Overview"]),
+    );
+    expect(settingLine(tree(), "sidebar.sessionTokens")).toHaveLength(0);
+    use("overview");
+    expect(words(tree())).toContain("Quick guide");
+    key("left");
+    expect(words(tree())).toContain("Quick guide");
+  });
+  it("toggles a single color table with working theme controls and a return to Overview", async () => {
+    const { host, tree, use, key, focus } = await openStudio();
+    use("colors");
+    expect(words(tree())).toContain("← Overview");
+    expect(words(tree())).not.toContain("Quick guide");
+    for (const role of COLOR_ROLES) {
+      const rows = settingLine(tree(), "colors." + role);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].props.justifyContent).toBe("space-between");
+    }
+    use("theme");
+    expect(host.dispatch).toHaveBeenCalledWith("theme.switch");
+    use("themeMode");
+    expect(host.dispatch).toHaveBeenCalledWith("theme.switch_mode");
+    use("preset:grey");
+    expect(words(settingLine(tree(), "preset.colors"))).toContain("grey");
+    focus("overview");
+    key("right");
+    expect(settingLine(tree(), "theme")).toHaveLength(1);
+    key("space");
+    expect(words(tree())).toContain("Quick guide");
+    use("colors");
+    use("colors");
+    expect(words(tree())).toContain("Quick guide");
+  });
+  it("quiets only the surface in Customize, including the collapsed sidebar, and restores it on close", async () => {
+    const { host, use } = await openStudio();
+    const surface = host.surface as unknown as SurfaceHost;
+    const sidebar = () =>
+      words(
+        SidebarPanel({ host: surface, sessionID: "ses_1", open: () => true, setOpen: () => {} }),
+      );
+    const status = () => words(StatusLine({ host: surface, sessionID: "ses_1" }));
+    const note = "Quota · editing in Customize";
+    expect(sidebar()).toEqual([note]);
+    expect(status()).not.toContain(note);
+    use("panel");
+    expect(sidebar()).toEqual([note]);
+    use("tab:statusLine");
+    expect(sidebar()).toContain("▼ Quota left");
+    expect(status()).toEqual([note]);
+    host.press("window", "escape");
+    expect(status()).not.toContain(note);
+    expect(sidebar()).toContain("▼ Quota left");
+  });
+  it("only previews a Studio toast on request and dismisses it when leaving", async () => {
+    const { host, use } = await openStudio();
+    use("tab:toast");
+    use("layout:detailed");
+    expect(host.toasts.preview).not.toHaveBeenCalled();
+    use("test");
+    expect(host.toasts.preview).toHaveBeenCalledExactlyOnceWith("ses_1", "test");
+    host.settings.setTab(undefined);
+    expect(host.toasts.closePreview).toHaveBeenCalled();
   });
 });

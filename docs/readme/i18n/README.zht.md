@@ -61,7 +61,7 @@ opencode plugin add @slkiser/opencode-quota
 
 ## 功能
 
-- **TUI** — 側邊欄面板、訊息輸入框下方的狀態列、通知和 `/quota` 視窗。
+- **TUI** — 側邊欄面板、訊息輸入框下方或上方的狀態列、通知和 `/quota` 視窗。
 - **Desktop** （實驗性，OpenCode `2.6.0+`）— 在側邊面板、標題列、輸入框、底部狀態列和通知中查看額度上限。也可以查看每日用量並修改設定。
 - **Web** — `/quota`、`/quota_usage` 和 `/quota_status` 會在聊天中貼出報告。AI 看不到這些報告。
 - **終端機** — 即使已關閉 OpenCode，也能查看配額。
@@ -99,11 +99,13 @@ npx @slkiser/opencode-quota@latest status
 
 ## 設定
 
-在 TUI 中開啟 `/quota_settings`，或在 Desktop 中開啟 **Settings → Quota**。**Quota Settings** 指令也能開啟同一設定頁面。
+在 TUI 中輸入 `/quota_settings`，或在 Rune Desktop 中選取 **Settings → Quota**（**Quota Settings**），即可在 1:1 預覽中自訂側邊欄展開和收合時的外觀、狀態列與通知。拖曳側邊欄中的供應商、資料列和分隔線，即時預覽配色，還能模擬警告、配額不足和錯誤。
+
+在 TUI 中，前往 **Plugin → Settings menu** 並選取 **Classic**，即可恢復原本的 **Layout** 和 **Colors** 分頁。
 
 Quota 會將設定儲存到 OpenCode 設定資料夾中的 `opencode-quota/settings.jsonc`，並保留註解。若要設定自訂供應商、Claude CLI 路徑或匯出路徑，請直接編輯該檔案。
 
-[設定、預設值及其在 TUI 和 Desktop 中的位置](../configuration.md)
+在 `sidebar.providerOrder` 中加入 `"---"` 即可插入分隔線。進度條預設為方頭（`blocks`），將 `layout.bar` 改為 `rounded-blocks` 或 `rounded-shades` 即可切換為圓頭。終端機需使用含圓頭字形的 Nerd Font 或套用 Powerline 修補程式的字型。 [設定、預設值及其在 TUI 和 Desktop 中的位置](../configuration.md)
 
 ## 供應商
 
@@ -170,7 +172,7 @@ Quota 會將設定儲存到 OpenCode 設定資料夾中的 `opencode-quota/setti
 
 ### 外部來源
 
-搭配使用的外掛、帳號輪替工具和指令碼可將 JSON 檔案寫入與 `snapshot-v6.json` 同一層的 `sources/` 資料夾。OpenCode Quota 會自動顯示配額。詳見[來源格式](../external-integration.md#source-format-version-1)。
+搭配使用的外掛、帳號輪替工具和指令碼可將 JSON 檔案寫入與 `snapshot-v6.json` 同一層的 `sources/` 資料夾。OpenCode Quota 會自動顯示配額。詳見[來源格式](../external-integration.md#publish-quota-from-a-plugin-or-tool)。
 
 ## 更新
 

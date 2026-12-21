@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 /**
- * The quota status line under the message box (§4.3) and at the bottom of Home. It asks for
+ * The quota status line above or below the message box (§4.3) and at the bottom of Home. It asks for
  * the room its narrowest form needs, up to a third of the footer row (`statusLineBasis`), and
  * takes all the room OpenCode's footer leaves free. It shows the most detail that fits every
  * provider, and scrolls when even "% only" does not fit: mouse wheel, or click "‹" / "+N ›".
@@ -20,11 +20,11 @@ import {
   statusLineWidth,
   statusMarkers,
 } from "../view/text.js";
-import { LineText, type SurfaceHost } from "./sidebar.js";
+import { EDITING_NOTE, LineText, type SurfaceHost } from "./sidebar.js";
 import { roleColor } from "./theme.js";
 
 /**
- * The status line shows under a session's message box: it is on, and its Settings tab is open,
+ * The status line shows next to a session's message box: it is on, and its Settings tab is open,
  * it shows next to the sidebar, or no sidebar panel with quota is on screen.
  */
 export function statusLineShows(host: SurfaceHost): boolean {
@@ -52,6 +52,7 @@ export function statusLineBasis(wanted: number, rowWidth: number, maxWidth: numb
 export function StatusLine(props: {
   host: SurfaceHost;
   sessionID?: string;
+  above?: boolean;
   /** The terminal's width: the footer row's width until the box is first measured. */
   terminalWidth?: () => number;
 }): JSX.Element {
@@ -70,6 +71,7 @@ export function StatusLine(props: {
     const snapshot = host.quota.snapshot(props.sessionID);
     return snapshot && statusLineInput(snapshot, display(), nowMs());
   };
+  const quiet = () => host.editing.studioSurface?.() === "statusLine";
   const big = () => display().statusLine.detail === "one";
   const layout = () => {
     const current = input();
@@ -88,6 +90,7 @@ export function StatusLine(props: {
     return line ? columnsOf(lineText(line)) : 0;
   };
   const basis = () => {
+    if (quiet()) return columnsOf(EDITING_NOTE) + 1;
     const current = input();
     if (!current || current.groups.length === 0) return 0;
     // One spare column, like `room` below.
@@ -124,19 +127,24 @@ export function StatusLine(props: {
     <box
       flexDirection="row"
       justifyContent="flex-end"
-      flexGrow={1000}
-      flexShrink={1}
-      flexBasis={basis()}
+      width={props.above ? "100%" : undefined}
+      height={props.above ? 1 : undefined}
+      alignSelf={props.above ? "flex-end" : "auto"}
+      flexGrow={props.above ? 0 : 1000}
+      flexShrink={props.above ? 0 : 1}
+      flexBasis={props.above ? "auto" : basis()}
       minWidth={0}
-      maxWidth={display().statusLine.width || undefined}
+      maxWidth={quiet() ? undefined : display().statusLine.width || undefined}
       overflow="hidden"
       onSizeChange={function (this: BoxRenderable) {
         // In OpenCode's footer the box can end up one column narrower than measured here
         // (seen at 200 columns), which cut the first letter; one spare column avoids it.
-        const width = Math.max(0, this.width - 1);
+        const width = props.above ? this.width : Math.max(0, this.width - 1);
         const row = this.parent?.width ?? 0;
         queueMicrotask(() => {
           setRoom(width);
+          if (width > 0 && props.sessionID)
+            host.editing.measureSurface?.(props.above ? "above" : "statusLine", width);
           setRowWidth(row);
         });
       }}
@@ -146,7 +154,7 @@ export function StatusLine(props: {
         if (direction === "up" || direction === "left") step(-1);
       }}
     >
-      <Show when={big() ? input() : undefined}>
+      <Show when={!quiet() && big() ? input() : undefined}>
         {(current: () => StatusInput) => (
           // The room is 0 until OpenCode measures the box; until then the line is drawn whole.
           <Show when={bigStatusLine(current(), room() || undefined)}>
@@ -156,7 +164,7 @@ export function StatusLine(props: {
           </Show>
         )}
       </Show>
-      <Show when={layout()}>
+      <Show when={!quiet() ? layout() : undefined}>
         {(current: () => StatusLayout) => (
           <>
             <Show when={statusMarkers(current()).before}>
@@ -197,6 +205,11 @@ export function StatusLine(props: {
             </Show>
           </>
         )}
+      </Show>
+      <Show when={quiet()}>
+        <text fg={host.theme().text.muted} selectable={false} wrapMode="none">
+          {EDITING_NOTE}
+        </text>
       </Show>
     </box>
   );

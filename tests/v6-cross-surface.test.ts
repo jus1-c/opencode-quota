@@ -43,6 +43,11 @@ import { createQuotaRpcBridge, createQuotaRpcEvents } from "./helpers/quota-rpc-
 import { writeSessionDatabase } from "./helpers/session-database.js";
 import { localDate, writeUsageHistory } from "./helpers/usage-history.js";
 
+// The host bridge and background file I/O can take longer than Vitest's default second on Windows CI.
+function waitForHost<T>(check: () => T | Promise<T>) {
+  return vi.waitFor(check, { timeout: 5_000 });
+}
+
 const CANARIES = {
   teamKey: "v6-team-key-secret-canary",
   failingKey: "v6-failing-key-secret-canary",
@@ -204,6 +209,17 @@ async function startHosts() {
       await (disposeServer as unknown as () => Promise<void>)?.();
     },
   };
+}
+
+/** Select Classic through the real immediate-save control before using its pages. */
+async function selectClassic(windowTree: () => unknown) {
+  clickable(windowTree(), "Plugin").props.onMouseUp();
+  const menu = () => settingLine(windowTree(), "system.settingsMenu");
+  await waitForHost(() => expect(words(menu())).toContain("New"));
+  clickable(menu(), "›").props.onMouseUp();
+  await waitForHost(() => expect(words(menu())).toContain("Classic"));
+  expect(words(windowTree())).toEqual(expect.arrayContaining(["Layout", "Colors", "Providers"]));
+  expect(words(windowTree())).not.toContain("Customize");
 }
 
 type Observation = { value: number; attributes?: Record<string, unknown> };
@@ -371,7 +387,7 @@ describe("v6 surfaces on the quota snapshot", () => {
 
     // Toast after a reply.
     tui.emit("session.execution.succeeded", { sessionID: "ses_1" });
-    await vi.waitFor(() => expect(tui.toast).toHaveBeenCalledOnce());
+    await waitForHost(() => expect(tui.toast).toHaveBeenCalledOnce());
     const toast = tui.toast.mock.calls[0]?.[0];
     expect(toast).toMatchObject({ variant: "info" });
     // No title: the rows say what it is.
@@ -392,7 +408,7 @@ describe("v6 surfaces on the quota snapshot", () => {
     // /quota opens the window on Limits: every row with its bar, percent, reset and pace.
     await tui.command("limits").run();
     const quotaWindow = () => textLines(tui.render("session.composer.top", { sessionID: "ses_1" }));
-    await vi.waitFor(() => expect(quotaWindow()).toContain("   Provider error 503"));
+    await waitForHost(() => expect(quotaWindow()).toContain("   Provider error 503"));
     // A release sets package.json to its tag first, such as 6.0.0-beta.1.
     const { version } = JSON.parse(
       await readFile(new URL("../package.json", import.meta.url), "utf8"),
@@ -406,8 +422,7 @@ describe("v6 surfaces on the quota snapshot", () => {
         "Plugin",
         // Every tab and the Settings label fit in the 120 columns the window starts with.
         "Settings",
-        "Layout",
-        "Colors",
+        "Customize",
         "Providers",
         "esc",
         // Like the window's other tabs: a provider one column in, its rows and errors three.
@@ -422,20 +437,22 @@ describe("v6 surfaces on the quota snapshot", () => {
     expect(quotaWindow()).not.toContain("Close");
 
     // /quota_usage opens it on Usage (its range list; the window starts without the keyboard, so
-    // no key hint), /quota_status on Plugin, /quota_settings on Layout's first page, All places.
+    // no key hint), /quota_status on Plugin, /quota_settings on Customize by default.
     await tui.command("usage").run();
-    await vi.waitFor(() =>
+    await waitForHost(() =>
       expect(quotaWindow()).toContainEqual(expect.stringContaining("90 days")),
     );
     await tui.command("status").run();
     expect(quotaWindow()).toContainEqual(expect.stringContaining("Copy the report"));
     await tui.command("settings").run();
-    expect(quotaWindow()).toContainEqual(expect.stringContaining("Layout preset"));
+    expect(activeLabels(tui.render("session.composer.top", { sessionID: "ses_1" }))).toContain(
+      "Customize",
+    );
 
     // The export file (version 3) and the gauges follow the snapshot without asking a provider
     // again.
     const exportPath = join(folders.root, "quota-export.json");
-    const exported = await vi.waitFor(async () => {
+    const exported = await waitForHost(async () => {
       const file = JSON.parse(await readFile(exportPath, "utf8"));
       expect(file.providers["quota-providers"]?.status).toBe("partial");
       return file;
@@ -480,7 +497,7 @@ describe("v6 surfaces on the quota snapshot", () => {
     ]);
 
     // No API key and no private error body reaches a surface, the RPC, a file or a gauge.
-    const savedSnapshot = await vi.waitFor(() =>
+    const savedSnapshot = await waitForHost(() =>
       readFile(join(folders.stateDir, "opencode-quota", "snapshot-v6.json"), "utf8"),
     );
     expectNoCanary(
@@ -497,6 +514,23 @@ describe("v6 surfaces on the quota snapshot", () => {
     // Settings: the window's Sidebar tab edits a draft that the real sidebar shows at once (the
     // tab expands the panel collapsed above); Save writes settings.jsonc and closes.
     const windowTree = () => tui.render("session.composer.top", { sessionID: "ses_1" });
+    clickable(windowTree(), "Sidebar").props.onMouseUp();
+    expect(words(sidebar())).toEqual(["Quota · editing in Customize"]);
+    expect(words(windowTree())).toContain("Session 1.20K (300) in · 45 out");
+    const studioTokens = () => settingLine(windowTree(), "sidebar.sessionTokens")[0]!;
+    expect(words(studioTokens())).toEqual(["Session tokens line", "[─●]"]);
+    studioTokens().props.onMouseUp({ button: 0 });
+    expect(words(windowTree())).not.toContain("Session 1.20K (300) in · 45 out");
+    expect(words(studioTokens())).toEqual(["Session tokens line", "[○─]"]);
+    studioTokens().props.onMouseUp({ button: 0 });
+    // The classic list previews its edits directly in the live panel.
+    await selectClassic(windowTree);
+    tui.typed("/quota_settings");
+    expect(activeLabels(windowTree())).toEqual(expect.arrayContaining(["Layout", "All places"]));
+    expect(quotaWindow()).toContainEqual(expect.stringContaining("Layout preset"));
+    clickable(windowTree(), "Sidebar").props.onMouseUp();
+    await tui.command("settings").run();
+    expect(activeLabels(windowTree())).toEqual(expect.arrayContaining(["Layout", "All places"]));
     clickable(windowTree(), "Sidebar").props.onMouseUp();
     expect(words(sidebar())).toContain("Session 1.20K (300) in · 45 out");
     const sessionTokens = settingLine(windowTree(), "sidebar.sessionTokens");
@@ -524,13 +558,14 @@ describe("v6 surfaces on the quota snapshot", () => {
       const tui = await startHosts();
       await tui.command("settings").run();
       const windowTree = () => tui.render("session.composer.top", { sessionID: "ses_1" });
+      if (tab === "Layout") await selectClassic(windowTree);
       // The tab bar shows the tabs around the current one; tab steps on to the others.
       for (let step = 0; step < 12 && !clickable(windowTree(), tab); step += 1) {
         tui.press("window", "tab");
       }
       clickable(windowTree(), tab).props.onMouseUp();
       if (page) clickable(windowTree(), page).props.onMouseUp();
-      await vi.waitFor(() => expect(words(windowTree())).not.toContain("Loading settings…"));
+      await waitForHost(() => expect(words(windowTree())).not.toContain("Loading settings…"));
       return { tui, windowTree };
     }
 
@@ -550,7 +585,7 @@ describe("v6 surfaces on the quota snapshot", () => {
       const { tui, windowTree } = await openSettings("Providers");
       try {
         // Only a ticked provider quota can't find has a word; the tick says the rest.
-        await vi.waitFor(() =>
+        await waitForHost(() =>
           expect(words(settingLine(windowTree(), "provider.cursor"))).toContain("not set up"),
         );
         expect(words(settingLine(windowTree(), "provider.copilot"))).toEqual([
@@ -590,7 +625,7 @@ describe("v6 surfaces on the quota snapshot", () => {
         for (let step = 0; step < 12 && !clickable(windowTree(), "Providers"); step += 1)
           tui.press("window", "tab");
         clickable(windowTree(), "Providers").props.onMouseUp();
-        await vi.waitFor(() =>
+        await waitForHost(() =>
           expect(words(settingLine(windowTree(), "provider.cursor"))).not.toContain("not set up"),
         );
         expect(words(settingLine(windowTree(), "provider.cursor"))).toContain("[x] Cursor");
@@ -611,7 +646,7 @@ describe("v6 surfaces on the quota snapshot", () => {
       const { tui, windowTree } = await openSettings("Layout", "Sidebar");
       try {
         const sidebar = () => words(tui.render("sidebar.content", { sessionID: "ses_1" }));
-        await vi.waitFor(() => expect(sidebar()).toContain("Plan ███████████████░░░ 81%"));
+        await waitForHost(() => expect(sidebar()).toContain("Plan ███████████████░░░ 81%"));
         clickable(settingLine(windowTree(), "sidebar.sessionTokens"), "›").props.onMouseUp();
         const path = join(folders.configDir, "opencode-quota", "settings.jsonc");
         const file = parseJsonc(await readFile(path, "utf8"));
@@ -620,15 +655,15 @@ describe("v6 surfaces on the quota snapshot", () => {
         file.statusLine = { detail: "one", withSidebar: true, window: { copilot: "month" } };
         file.words = { percent: "used" };
         await writeFile(path, JSON.stringify(file));
-        await vi.waitFor(() =>
+        await waitForHost(() =>
           expect(sidebar().join(" ")).toContain("Sidebar… ███░░░░░░░░░░░ 19%"),
         );
         expect(sidebar()).toContain("▼ Quota used");
         expect(sidebar().join(" ")).not.toContain("Session 1.20K");
         const footer = () => words(tui.render("prompt.footer", { sessionID: "ses_1" })).join(" ");
-        await vi.waitFor(() => expect(footer()).toContain("19%"));
+        await waitForHost(() => expect(footer()).toContain("19%"));
         tui.emit("session.execution.succeeded", { sessionID: "ses_1" });
-        await vi.waitFor(() =>
+        await waitForHost(() =>
           expect(tui.toast).toHaveBeenLastCalledWith(
             expect.objectContaining({ message: expect.stringContaining("Reply") }),
           ),
@@ -649,7 +684,7 @@ describe("v6 surfaces on the quota snapshot", () => {
       try {
         const footer = () => words(tui.render("prompt.footer", { sessionID: "ses_1" })).join(" ");
         // No sidebar on screen yet: the status line shows.
-        await vi.waitFor(() => expect(footer()).toContain("81% left"));
+        await waitForHost(() => expect(footer()).toContain("81% left"));
         tui.render("sidebar.content", { sessionID: "ses_1" });
         expect(footer()).toBe("");
 
@@ -660,7 +695,16 @@ describe("v6 surfaces on the quota snapshot", () => {
           tui.press("window", "tab");
         }
         clickable(windowTree(), "Status line").props.onMouseUp();
-        await vi.waitFor(() => expect(words(windowTree())).not.toContain("Loading settings…"));
+        await waitForHost(() => expect(words(windowTree())).not.toContain("Loading settings…"));
+        expect(footer()).toBe("Quota · editing in Customize");
+        expect(words(windowTree()).join(" ")).toContain("81% left");
+        expect(words(settingLine(windowTree(), "statusLine.withSidebar"))).toEqual([
+          "Next to sidebar",
+          "[○─]",
+        ]);
+        await selectClassic(windowTree);
+        clickable(windowTree(), "Layout").props.onMouseUp();
+        clickable(windowTree(), "Status line").props.onMouseUp();
         expect(words(settingLine(windowTree(), "statusLine.withSidebar")).join(" ")).toContain(
           "Next to the sidebar ‹ hide the line ›",
         );
@@ -671,7 +715,7 @@ describe("v6 surfaces on the quota snapshot", () => {
         // With the sidebar panel off, the sidebar shows no quota, so the status line does.
         file.sidebar = { show: false };
         await writeFile(path, JSON.stringify(file));
-        await vi.waitFor(() => expect(footer()).toContain("81% left"));
+        await waitForHost(() => expect(footer()).toContain("81% left"));
       } finally {
         await tui.dispose();
       }
@@ -689,8 +733,8 @@ describe("v6 surfaces on the quota snapshot", () => {
       const fetchedTeam = () => vi.mocked(fetch).mock.calls.some(([url]) => url === teamUrl);
       const { tui, windowTree } = await openSettings("Layout", "All places");
       const sidebar = () => words(tui.render("sidebar.content", { sessionID: "ses_1" }));
-      await vi.waitFor(() => expect(sidebar()).toContain("Plan ████████████████░░░░ 81%"));
-      await vi.waitFor(() => expect(settingLine(windowTree(), "words.percent")).toHaveLength(1));
+      await waitForHost(() => expect(sidebar()).toContain("Plan ████████████████░░░░ 81%"));
+      await waitForHost(() => expect(settingLine(windowTree(), "words.percent")).toHaveLength(1));
 
       // The sidebar shows the new words before they are saved.
       clickable(settingLine(windowTree(), "words.percent"), "‹").props.onMouseUp();
@@ -700,7 +744,7 @@ describe("v6 surfaces on the quota snapshot", () => {
 
       clickable(windowTree(), "Providers").props.onMouseUp();
       const team = () => settingLine(windowTree(), "custom.team-accounting");
-      await vi.waitFor(() => expect(team()).toHaveLength(1));
+      await waitForHost(() => expect(team()).toHaveLength(1));
       expect(words(windowTree())).toEqual(
         expect.arrayContaining([
           "Custom providers (added in settings.jsonc)",
@@ -715,7 +759,7 @@ describe("v6 surfaces on the quota snapshot", () => {
       clickable(team(), "›").props.onMouseUp();
       clickable(windowTree(), "Save").props.onMouseUp();
       const settingsFile = join(folders.configDir, "opencode-quota", "settings.jsonc");
-      await vi.waitFor(async () =>
+      await waitForHost(async () =>
         expect(parseJsonc(await readFile(settingsFile, "utf8"))).toMatchObject({
           words: { percent: "used" },
           providers: { custom: [{ id: "team-accounting", enabled: true }] },
@@ -726,7 +770,7 @@ describe("v6 surfaces on the quota snapshot", () => {
 
       // The plugin uses the saved settings at once: the next check asks the custom provider.
       await tui.command("settings").run();
-      await vi.waitFor(() => expect(fetchedTeam()).toBe(true));
+      await waitForHost(() => expect(fetchedTeam()).toBe(true));
       await tui.dispose();
     });
 
@@ -744,18 +788,18 @@ describe("v6 surfaces on the quota snapshot", () => {
       const custom = async () => parseJsonc(await readFile(settingsFile, "utf8")).providers.custom;
       const { tui, windowTree } = await openSettings("Providers");
       const team = () => settingLine(windowTree(), "custom.team-accounting");
-      await vi.waitFor(() => expect(team()).toHaveLength(1));
+      await waitForHost(() => expect(team()).toHaveLength(1));
       clickable(team(), "›").props.onMouseUp();
 
       // An agent points the provider somewhere else (saved switched off) before the user saves.
       settings("https://other.example/accounting");
-      await vi.waitFor(() =>
+      await waitForHost(() =>
         expect(words(team()).join(" ")).toContain("https://other.example/accounting"),
       );
       clickable(windowTree(), "Save").props.onMouseUp();
 
       // Too long to follow the value in 120 columns: the note goes on a line under it.
-      await vi.waitFor(() =>
+      await waitForHost(() =>
         expect(words(windowTree())).toContain(
           "changed since you reviewed it; look again · https://other.example/accounting",
         ),
@@ -800,9 +844,9 @@ describe("v6 surfaces on the quota snapshot", () => {
     // The palette's usage command opens the window on its Usage tab, on Today.
     await tui.command("usage").run();
     const usageTab = () => tui.render("session.composer.top", { sessionID: "ses_1" });
-    await vi.waitFor(() => expect(activeLabels(usageTab())).toContain("Today"));
+    await waitForHost(() => expect(activeLabels(usageTab())).toContain("Today"));
     clickable(usageTab(), "7 days").props.onMouseUp();
-    await vi.waitFor(() => expect(words(usageTab()).join(" ")).toContain("Daily cost"));
+    await waitForHost(() => expect(words(usageTab()).join(" ")).toContain("Daily cost"));
     const tab = words(usageTab());
     expect(tab).toEqual(
       expect.arrayContaining([
@@ -859,19 +903,19 @@ describe("v6 surfaces on the quota snapshot", () => {
     const usageTab = () => tui.render("session.composer.top", { sessionID: "ses_1" });
 
     tui.typed("/quota_usage 30d");
-    await vi.waitFor(() => expect(words(usageTab())).toContain("Breakdown"));
+    await waitForHost(() => expect(words(usageTab())).toContain("Breakdown"));
     expect(activeLabels(usageTab())).toContain("30 days");
     expect(words(usageTab())).toContainEqual(expect.stringMatching(/ 2 sessions · API estimate/u));
 
     tui.typed(`/quota_usage between ${localDate(-12)} ${localDate(-8)}`);
-    await vi.waitFor(() => expect(activeLabels(usageTab())).toContain("Between"));
+    await waitForHost(() => expect(activeLabels(usageTab())).toContain("Between"));
     // d puts the typed dates in two boxes to change them.
     expect(findAll(usageTab(), (node) => node.type === "input")).toEqual([]);
     tui.press("tab", "d");
     expect(
       findAll(usageTab(), (node) => node.type === "input").map((node) => node.props.value),
     ).toEqual([localDate(-12), localDate(-8)]);
-    await vi.waitFor(() =>
+    await waitForHost(() =>
       expect(words(usageTab())).toContainEqual(expect.stringMatching(/^1 ● mystery-old /u)),
     );
 
@@ -889,8 +933,8 @@ describe("v6 surfaces on the quota snapshot", () => {
 
     // All time counts the session from 10 days ago too.
     tui.typed("/quota_usage all");
-    await vi.waitFor(() => expect(activeLabels(usageTab())).toContain("All time"));
-    await vi.waitFor(() =>
+    await waitForHost(() => expect(activeLabels(usageTab())).toContain("All time"));
+    await waitForHost(() =>
       expect(words(usageTab())).toContainEqual(
         expect.stringMatching(/ 2 sessions · API estimate/u),
       ),
@@ -898,7 +942,7 @@ describe("v6 surfaces on the quota snapshot", () => {
 
     // A bare /quota_usage starts on Today again.
     tui.typed("/quota_usage");
-    await vi.waitFor(() => expect(activeLabels(usageTab())).toContain("Today"));
+    await waitForHost(() => expect(activeLabels(usageTab())).toContain("Today"));
     expect(activeLabels(usageTab())).not.toContain("All time");
     await tui.dispose();
   });
@@ -911,11 +955,11 @@ describe("v6 surfaces on the quota snapshot", () => {
     // On by default: /tokens_monthly opens Usage on the last 30 days, /tokens_all on all time,
     // /tokens_between on its dates.
     tui.typed("/tokens_monthly");
-    await vi.waitFor(() => expect(activeLabels(windowTree())).toContain("30 days"));
+    await waitForHost(() => expect(activeLabels(windowTree())).toContain("30 days"));
     tui.typed("/tokens_all");
-    await vi.waitFor(() => expect(activeLabels(windowTree())).toContain("All time"));
+    await waitForHost(() => expect(activeLabels(windowTree())).toContain("All time"));
     tui.typed(`/tokens_between ${localDate(-12)} ${localDate(-8)}`);
-    await vi.waitFor(() => expect(activeLabels(windowTree())).toContain("Between"));
+    await waitForHost(() => expect(activeLabels(windowTree())).toContain("Between"));
     tui.press("tab", "d");
     expect(
       findAll(windowTree(), (node) => node.type === "input").map((node) => node.props.value),
@@ -924,7 +968,7 @@ describe("v6 surfaces on the quota snapshot", () => {
     // Plugin's switch saves it at once.
     tui.typed("/quota_status");
     const oldCommands = () => settingLine(windowTree(), "system.oldCommands");
-    await vi.waitFor(() =>
+    await waitForHost(() =>
       expect(words(oldCommands())).toEqual(expect.arrayContaining(["Old command names", "on"])),
     );
     clickable(oldCommands(), "›").props.onMouseUp();
@@ -961,9 +1005,9 @@ describe("v6 surfaces on the quota snapshot", () => {
       { timeout: 20_000, interval: 200 },
     );
     tui.typed("/tokens_monthly");
-    await vi.waitFor(() => expect(activeLabels(windowTree())).toContain("30 days"));
+    await waitForHost(() => expect(activeLabels(windowTree())).toContain("30 days"));
     tui.typed(`/tokens_between ${localDate(-6)} ${localDate(-3)}`);
-    await vi.waitFor(() => expect(activeLabels(windowTree())).toContain("Between"));
+    await waitForHost(() => expect(activeLabels(windowTree())).toContain("Between"));
     tui.press("tab", "d");
     expect(
       findAll(windowTree(), (node) => node.type === "input").map((node) => node.props.value),
@@ -976,11 +1020,11 @@ describe("v6 surfaces on the quota snapshot", () => {
     const tui = await startHosts();
     const usageTab = () => tui.render("session.composer.top", { sessionID: "ses_1" });
     await tui.command("usage").run();
-    await vi.waitFor(() => expect(words(usageTab())).toContain("Breakdown"));
+    await waitForHost(() => expect(words(usageTab())).toContain("Breakdown"));
 
     tui.press("tab", "p");
 
-    await vi.waitFor(() =>
+    await waitForHost(() =>
       expect(tui.toast).toHaveBeenCalledWith({
         variant: "error",
         title: "Prices",

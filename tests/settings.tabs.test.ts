@@ -44,6 +44,7 @@ const EXPECTED = {
   },
   statusLine: {
     show: true,
+    position: "below",
     withSidebar: false,
     withSidePanel: true,
     composerPill: true,
@@ -126,6 +127,7 @@ const EXPECTED = {
     exportPath: "",
     telemetry: false,
     oldCommands: true,
+    settingsMenu: "new",
   },
 };
 
@@ -136,6 +138,12 @@ describe("one file section per Settings tab", () => {
     expect(Object.keys(defaultSettings())).toEqual(Object.keys(EXPECTED));
     // The words the view uses until the server sends its own.
     expect(DEFAULT_WORDS).toEqual(EXPECTED.words);
+  });
+  it("accepts only session status line positions", () => {
+    const key = "statusLine.position";
+    for (const value of ["below", "above"])
+      expect(checkSetting(key, value)).toEqual({ value, issues: [] });
+    expect(checkSetting(key, "top").issues).toHaveLength(1);
   });
   it("accepts only booleans for connected provider prices", () => {
     const key = "providers.pricing.refreshConnectedProviders";
@@ -272,6 +280,26 @@ async function connect() {
   );
   return { server, display: createFileDisplay(server) };
 }
+
+it("validates the TUI menu and saves both choices without touching the draft", async () => {
+  const key = "system.settingsMenu";
+  await file('// keep\n{ "version": 6 }');
+  const { server } = await connect();
+  expect(server.value(key)).toBe("new");
+  server.set("layout.barWidth", 12);
+  for (const menu of ["classic", "new"]) {
+    expect(checkSetting(key, menu).issues).toEqual([]);
+    await server.saveNow(key, menu);
+    expect((await loadSettings()).settings.system.settingsMenu).toBe(menu);
+    expect(server.dirty()).toBe(true);
+    expect(server.value("layout.barWidth")).toBe(12);
+  }
+  const text = await readFile(settingsPath(), "utf8");
+  expect(text).toContain("// keep");
+  expect(text).not.toContain("barWidth");
+  expect((await saveSettings({ system: { settingsMenu: "old" } })).ok).toBe(false);
+  expect(await readFile(settingsPath(), "utf8")).toBe(text);
+});
 
 it("a hand edit reaches two TUI settings clients and leaves a draft on top", async () => {
   await file('{ "version": 6 }');

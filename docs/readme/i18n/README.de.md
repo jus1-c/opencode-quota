@@ -61,7 +61,7 @@ Ein Eintrag lädt sowohl den Server als auch die TUI.
 
 ## Funktionen
 
-- **TUI** — Ein Bereich in der Seitenleiste, eine Statuszeile unter dem Eingabefeld, Benachrichtigungen und das Fenster `/quota`.
+- **TUI** — Ein Bereich in der Seitenleiste, eine Statuszeile unter oder über dem Eingabefeld, Benachrichtigungen und das Fenster `/quota`.
 - **Desktop** (experimentell, OpenCode `2.6.0+`) — Prüfe Limits im Seitenbereich, in der Titelleiste, am Eingabefeld, in der unteren Leiste und in Benachrichtigungen. Desktop zeigt auch den täglichen Verbrauch und die Einstellungen.
 - **Web** — `/quota`, `/quota_usage` und `/quota_status` veröffentlichen Berichte im Chat. Die KI sieht diese Berichte nie.
 - **Terminal** — Prüfe dein Kontingent auch bei geschlossenem OpenCode.
@@ -99,11 +99,13 @@ Siehe [Unterschiede zwischen den Terminalbefehlen](../troubleshooting.md#termina
 
 ## Einstellungen
 
-Öffne `/quota_settings` in der TUI oder **Settings → Quota** in Desktop. Der Befehl **Quota Settings** öffnet dieselbe Seite.
+Öffne in der TUI `/quota_settings` oder in Rune Desktop **Settings → Quota** (**Quota Settings**). In der 1:1-Vorschau kannst du die offene und eingeklappte Seitenleiste, die Statuszeile und Benachrichtigungen anpassen. Verschiebe Anbieter, Zeilen und Trennlinien in der Seitenleiste per Drag-and-drop, sieh Farbänderungen sofort und simuliere Warnungen, knappes Kontingent oder Fehler.
+
+Wähle in der TUI unter **Plugin → Settings menu** die Option **Classic**, um die Tabs **Layout** und **Colors** wieder anzuzeigen.
 
 Quota speichert die Einstellungen unter `opencode-quota/settings.jsonc` im Konfigurationsordner von OpenCode und behält deine Kommentare bei. Eigene Anbieter, den Pfad zur Claude CLI und den Exportpfad legst du direkt in der Datei fest.
 
-[Einstellungen, Standardwerte und ihre Position in TUI und Desktop](../configuration.md)
+Mit `"---"` in `sidebar.providerOrder` fügst du eine Trennlinie ein. Für runde Balkenenden stellst du `layout.bar` von `blocks` (Standard, eckig) auf `rounded-blocks` oder `rounded-shades`. Im Terminal brauchst du dafür einen Nerd Font oder eine für Powerline angepasste Schrift mit abgerundeten Zeichen. [Einstellungen, Standardwerte und ihre Position in TUI und Desktop](../configuration.md)
 
 ## Anbieter
 
@@ -170,7 +172,7 @@ Verfolge einen weiteren Anbieter über seine Kontingent-API oder eine lokale Sch
 
 ### Externe Quellen
 
-Begleitplugins, Tools zum Kontowechsel und Skripte können eine JSON-Datei im Ordner `sources/` neben `snapshot-v6.json` ablegen. OpenCode Quota zeigt das Kontingent automatisch an. Siehe [Quellformat](../external-integration.md#source-format-version-1).
+Begleitplugins, Tools zum Kontowechsel und Skripte können eine JSON-Datei im Ordner `sources/` neben `snapshot-v6.json` ablegen. OpenCode Quota zeigt das Kontingent automatisch an. Siehe [Quellformat](../external-integration.md#publish-quota-from-a-plugin-or-tool).
 
 ## Aktualisieren
 
