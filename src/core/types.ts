@@ -42,6 +42,8 @@ export type QuotaRow = {
   providerId: string;
   /** Account or plan shown after the provider name, for example "work" or "SuperGrok". */
   account?: string;
+  /** The alias and source without the provider's plan, when different from account. */
+  accountWithoutPlan?: string;
   /** Default label, for example "5h", "Weekly", "Fable", "Balance". */
   label: string;
   type: RowType;
@@ -68,6 +70,8 @@ export type QuotaRow = {
   resetsAt?: string;
   /** ISO time the window started (pace marker and runs-out estimate). */
   windowStartedAt?: string;
+  /** Expirations of available manual resets, earliest first. */
+  resetCreditExpiries?: string[];
 };
 
 export type QuotaErrorCode =

@@ -118,6 +118,8 @@ function checkRow(providerId: string, value: unknown): QuotaRow | string {
     const account = cleanText(value.account, LABEL_MAX_CODE_POINTS);
     if (!account) return "invalid account";
     row.account = account;
+    const withoutPlan = cleanText(value.accountWithoutPlan, LABEL_MAX_CODE_POINTS);
+    if (withoutPlan) row.accountWithoutPlan = withoutPlan;
   }
   if (value.window !== undefined) {
     if (!isQuotaWindow(value.window)) return "invalid window";
@@ -138,6 +140,9 @@ function checkRow(providerId: string, value: unknown): QuotaRow | string {
   if (value.flag !== undefined) {
     if (typeof value.flag !== "boolean") return "invalid flag";
     row.flag = value.flag;
+  }
+  if (row.id === "openai.reset_credits" && Array.isArray(value.resetCreditExpiries)) {
+    row.resetCreditExpiries = value.resetCreditExpiries.filter(isIsoTime);
   }
   if (value.text !== undefined) {
     const text = cleanText(value.text, TEXT_MAX_CODE_POINTS);

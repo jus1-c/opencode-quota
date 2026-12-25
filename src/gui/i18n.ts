@@ -9,6 +9,7 @@ export const en = {
   "window.title": "OpenCode Quota",
   "window.loading": "Asking the server for quota…",
   "window.unavailable": "OpenCode Quota's server plugin is not loaded on this server.",
+  "window.offline": "This server is offline. Quota will return when it reconnects.",
   "window.error": "Could not load quota: {{message}}",
   "window.refresh": "Check providers now",
 
@@ -197,6 +198,9 @@ export const en = {
   "setting.toast.show.description": "After replies, compaction or failures.",
   "setting.sidebar.sessionTokens": "Session tokens line",
   "setting.sidebar.sessionTokens.description": "Shown below providers.",
+  "setting.sidebar.showPlan": "Show subscription plan",
+  "setting.sidebar.showPlan.description":
+    "After an account alias, such as Work (Plus). The Limits tab keeps it.",
   "setting.sidebar.runsOut": "Runs out in …",
   "setting.sidebar.runsOut.description": "Below a row if your pace runs out before reset.",
   "setting.collapsed.runsOut": "Runs out in …",
@@ -211,6 +215,9 @@ export const en = {
   "setting.statusLine.home.description": "Before opening a session.",
   "setting.statusLine.detail": "Show",
   "setting.statusLine.detail.description": "Details per provider.",
+  "setting.statusLine.showPlan": "Show subscription plan",
+  "setting.statusLine.showPlan.description":
+    "After an account alias, such as Work (Plus). The Limits tab keeps it.",
   "setting.statusLine.runsOut": "Runs out in …",
   "setting.statusLine.runsOut.description": "After a provider if your pace runs out before reset.",
   "setting.statusLine.width": "Width",
@@ -276,6 +283,9 @@ export const en = {
   "setting.words.detail": "Extra rows",
   "setting.words.detail.description": "Include code review and extra usage rows.",
   "setting.words.onlyCurrentModel": "Only the current model's providers",
+  "setting.words.customProviderPrefix": "Custom providers prefix",
+  "setting.words.customProviderPrefix.description":
+    "Show 'Custom providers (...)' when several custom sources appear. Off keeps it only for name clashes or partial errors.",
   "setting.words.sessionTokens": "Session tokens count",
   "setting.providers.cursor.plan": "Cursor plan",
   "setting.providers.cursor.plan.description": "Shows included API budget as %.",
@@ -288,6 +298,9 @@ export const en = {
   "setting.providers.opencode.monthlyLimitUsd.description":
     "Monthly USD. Blank uses Console budget.",
   "setting.providers.openai.codexCliSource": "OpenAI Codex CLI quota",
+  "setting.providers.openai.resetCredits": "OpenAI rate limit resets",
+  "setting.providers.openai.resetCredits.description":
+    "Show available manual resets. Checks expiration dates when resets remain.",
   "setting.providers.openai.codexCliSource.description":
     "Reads Codex CLI login for ChatGPT. Multiple OpenAI logins require an account match.",
   "setting.providers.checking.minIntervalMs": "Check for new numbers",

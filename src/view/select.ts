@@ -12,7 +12,8 @@ import type {
   Words,
 } from "../core/types.js";
 import { ALL_PROVIDERS } from "../core/windows.js";
-import { SIDEBAR_DIVIDER_ID } from "../settings/display.js";
+import { SIDEBAR_DIVIDER_ID, type SurfaceSettings } from "../settings/display.js";
+import { resetCreditText } from "./format.js";
 
 export type Surface = "sidebar" | "collapsed" | "statusLine" | "toast";
 
@@ -31,6 +32,8 @@ export type SurfaceRows = {
    * line share, and on the toast.
    */
   names?: Record<string, string>;
+  /** Show a subscription plan after an account alias, such as "Work (Plus)". */
+  showPlan?: boolean;
 };
 
 /** The window a provider shows in the collapsed sidebar and the status line. */
@@ -111,6 +114,24 @@ export function compactName(group: Group): string {
     return group.id.endsWith(".codex_credits") ? `${group.name} (Codex CLI)` : "Codex CLI";
   }
   return group.name;
+}
+
+/** Keep distinguishing plans when two accounts would otherwise share a title.
+ * Reserve original labels too, since a collision can put either one back. */
+function withoutPlans(provider: ProviderSnapshot, groups: Group[]): Group[] {
+  if (provider.providerId === "quota-providers" || provider.providerId.startsWith("ext-"))
+    return groups;
+  // An error heading can remain even when all of its rows are hidden.
+  const aliases = new Map(provider.rows.map((row) => [row.account, row.accountWithoutPlan]));
+  return groups.map((group) => {
+    const account = aliases.get(group.account);
+    if (!account) return group;
+    const collision = groups.some(
+      (other) =>
+        other !== group && (other.account === account || aliases.get(other.account) === account),
+    );
+    return collision ? group : { ...group, account, title: `${group.name} (${account})` };
+  });
 }
 
 /** `ids` first in the given order, then the rest in their own order. */
@@ -200,10 +221,12 @@ export function visibleGroups(
   settings: RowSettings,
   surface: Surface,
   words: Words,
+  resets?: { format: SurfaceSettings["sidebar"]["resetCredits"]; separator: string; nowMs: number },
 ): Group[] {
   const shown = settings[surface];
   const names = settings[surface === "toast" ? "toast" : "sidebar"].names ?? {};
   const hidden = new Set(shown.hidden);
+  if (resets?.format === "off") hidden.add("openai.reset_credits");
   const currentModel = words.onlyCurrentModel ? snapshot.currentModelProviderIds : undefined;
   const rowPrefixes = words.onlyCurrentModel ? snapshot.currentModelRowPrefixes : undefined;
   const providers = ordered(
@@ -224,25 +247,43 @@ export function visibleGroups(
         (row) => prefixes === undefined || prefixes.some((prefix) => row.id.startsWith(prefix)),
       )
       .filter((row) => words.detail === "detailed" || row.prominence === "primary")
-      .map((row) => visibleRow(row, names));
-    return groupsOf(provider, rows);
+      .map((row) =>
+        visibleRow(
+          resets && row.id === "openai.reset_credits"
+            ? {
+                ...row,
+                text: resetCreditText(row, resets.format, resets.separator, words, resets.nowMs),
+              }
+            : row,
+          names,
+        ),
+      );
+    const accounts = groupsOf(provider, rows);
+    return shown.showPlan === false ? withoutPlans(provider, accounts) : accounts;
   });
 
-  // Only a single account has the bare provider id. A partial failure may belong to
-  // a different custom source with no rows, so keep the collective heading there.
-  const custom = groups.find((group) => group.id === "quota-providers");
-  if (custom?.account && !custom.error) {
-    const name = custom.account.toLowerCase();
-    const collision = groups.some(
+  // Only a single account has the bare provider id, unless the collective prefix is turned off.
+  // A partial failure may belong to a different custom source with no rows, so keep the collective
+  // heading there; check collisions before mutating so duplicate custom names stay distinct.
+  const canUnwrap = (group: Group) => {
+    if (!group.account || group.error) return false;
+    const name = group.account.toLowerCase();
+    return !groups.some(
       (other) =>
-        other !== custom &&
-        (other.name.toLowerCase() === name || other.title.toLowerCase() === name),
+        other !== group &&
+        (other.name.toLowerCase() === name ||
+          other.title.toLowerCase() === name ||
+          (other.providerId === "quota-providers" && other.account?.toLowerCase() === name)),
     );
-    if (!collision) {
-      custom.name = custom.account;
-      custom.title = custom.account;
-      delete custom.account;
-    }
+  };
+  const customCandidates =
+    words.customProviderPrefix !== false
+      ? groups.filter((group) => group.id === "quota-providers")
+      : groups.filter((group) => group.providerId === "quota-providers");
+  for (const custom of customCandidates.filter(canUnwrap)) {
+    custom.name = custom.account!;
+    custom.title = custom.account!;
+    delete custom.account;
   }
   return groups;
 }

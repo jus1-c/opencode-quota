@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { QuotaRow, QuotaSnapshot } from "../src/core/types.js";
+import type { ProviderSnapshot, QuotaRow, QuotaSnapshot } from "../src/core/types.js";
 import {
   displayOf,
   limitCards,
@@ -122,6 +122,46 @@ describe("GUI limits display settings", () => {
 });
 
 describe("GUI limit cards", () => {
+  it("expands every manual-credit expiry into its own row", () => {
+    const reset = row("openai.reset_credits", {
+      label: "Credits",
+      amount: { decimal: "3", unit: { kind: "count", unit: "credit" } },
+      resetCreditExpiries: [28, 29].map((day) => new Date(2026, 9, day, 1).toISOString()),
+    });
+    const snapshot: QuotaSnapshot = {
+      ...SNAPSHOT,
+      providers: [
+        ...SNAPSHOT.providers,
+        {
+          providerId: "openai",
+          label: "OpenAI",
+          refreshing: false,
+          checkedAtMs: NOW,
+          rows: [reset],
+        },
+      ],
+    };
+    const rows = limitCards(snapshot, displayOf(snapshot), NOW).find(
+      (card) => card.providerId === "openai",
+    )?.rows;
+    expect(rows?.map(({ name, value }) => [name, value])).toEqual([
+      ["Credits", "3 credits"],
+      ["Expires", "2026-10-28 01:00"],
+      ["Expires", "2026-10-29 01:00"],
+    ]);
+  });
+
+  it("keeps a percent row's level even when it carries credit expiries", () => {
+    const mixed = row("openai.reset_credits", {
+      percentRemaining: 30,
+      amount: { decimal: "3", unit: { kind: "count", unit: "credit" } },
+      resetCreditExpiries: ["2026-10-28T01:00:00.000Z"],
+    });
+    const providers = [{ providerId: "openai", label: "OpenAI", refreshing: false, rows: [mixed] }];
+    const [card] = limitCards({ ...SNAPSHOT, providers }, displayOf(SNAPSHOT), NOW);
+    expect(card?.rows[0]).toMatchObject({ percent: 30, level: "warning", value: "30% left" });
+  });
+
   it("shows each row's percent, reset, pace, even-use mark and level by share left", () => {
     const [anthropic] = limitCards(SNAPSHOT, displayOf(SNAPSHOT), NOW);
     expect(anthropic).toMatchObject({ name: "Anthropic", current: true });
@@ -181,6 +221,37 @@ describe("GUI limit cards", () => {
     expect(limitProviders(SNAPSHOT)).toEqual([
       ["anthropic", "Anthropic"],
       ["openrouter", "OpenRouter"],
+    ]);
+  });
+
+  it("keeps subscription plans in Limits when the sidebar hides them", () => {
+    const plans: ProviderSnapshot = {
+      providerId: "openai",
+      label: "OpenAI",
+      refreshing: false,
+      checkedAtMs: NOW,
+      rows: [
+        row("openai.personal", {
+          account: "Personal (Plus)",
+          accountWithoutPlan: "Personal",
+          label: "5h",
+          window: "five_hour",
+          percentRemaining: 40,
+        }),
+        row("openai.work", {
+          account: "Work (Plus)",
+          accountWithoutPlan: "Work",
+          label: "5h",
+          window: "five_hour",
+          percentRemaining: 82,
+        }),
+      ],
+    };
+    const snapshot = withValues({ "sidebar.showPlan": false, "statusLine.showPlan": false });
+    const shown = { ...snapshot, providers: [plans] };
+    expect(limitCards(shown, displayOf(shown), NOW).map((card) => card.account)).toEqual([
+      "Personal (Plus)",
+      "Work (Plus)",
     ]);
   });
 });

@@ -48,7 +48,7 @@ export const PROVIDER_KEYS: Readonly<Record<string, readonly string[]>> = {
     "providers.cursor.billingCycleStartDay",
   ],
   opencode: ["providers.opencode.monthlyLimitUsd"],
-  openai: ["providers.openai.codexCliSource"],
+  openai: ["providers.openai.codexCliSource", "providers.openai.resetCredits"],
 };
 
 const colorKeys = (roles: readonly string[]) => roles.map((role) => `colors.${role}`);
@@ -56,7 +56,11 @@ const colorKeys = (roles: readonly string[]) => roles.map((role) => `colors.${ro
 /** Every section, in page order. */
 export const SECTIONS: readonly Section[] = [
   { id: "places", keys: ["sidebar.show", "collapsed.show", "statusLine.show", "toast.show"] },
-  { id: "sidebar", keys: ["sidebar.sessionTokens", "sidebar.runsOut"], editor: "sidebar" },
+  {
+    id: "sidebar",
+    keys: ["sidebar.sessionTokens", "sidebar.showPlan", "sidebar.runsOut"],
+    editor: "sidebar",
+  },
   { id: "collapsed", keys: ["collapsed.runsOut"], editor: "collapsed" },
   {
     id: "statusLine",
@@ -65,6 +69,7 @@ export const SECTIONS: readonly Section[] = [
       "statusLine.composerPill",
       "statusLine.home",
       "statusLine.detail",
+      "statusLine.showPlan",
       "statusLine.runsOut",
       "statusLine.width",
       "statusLine.autoScrollSeconds",
@@ -122,6 +127,7 @@ export const SECTIONS: readonly Section[] = [
       "words.rowNames",
       "words.detail",
       "words.onlyCurrentModel",
+      "words.customProviderPrefix",
       "words.sessionTokens",
     ],
   },

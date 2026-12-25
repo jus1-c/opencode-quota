@@ -1066,6 +1066,7 @@ describe("quota window: the Settings tabs on the keyboard", () => {
       "words.rowNames",
       "words.detail",
       "words.onlyCurrentModel",
+      "words.customProviderPrefix",
       "words.sessionTokens",
     ]);
     expect(words(windowTree())).toEqual(expect.arrayContaining(["Words", "What shows"]));
@@ -1739,6 +1740,17 @@ describe("Customize in the mounted Settings window", () => {
     host.press("confirmClose", "d");
     expect(host.display.shown().statusLine.position).toBe("below");
     expect(host.saveCalls).toEqual([]);
+  });
+  it("keeps reset credit formats independently adjustable in Customize", async () => {
+    const { host, tree, use } = await openStudio();
+    expect(words(settingLine(tree(), "sidebar.resetCredits")).join(" ")).toContain("3 · 01-15");
+    use("sidebar.resetCredits");
+    expect(host.display.shown().sidebar.resetCredits).toBe("expiry");
+    use("tab:statusLine");
+    expect(words(settingLine(tree(), "statusLine.resetCredits")).join(" ")).toContain("off");
+    use("statusLine.resetCredits");
+    expect(host.display.shown().statusLine.resetCredits).toBe("count");
+    expect(host.display.shown().sidebar.resetCredits).toBe("expiry");
   });
   it("allows a status mock wider than 60 cells up to the measured line and frame width", async () => {
     const { host, tree, use } = await openStudio();

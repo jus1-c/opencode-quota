@@ -460,9 +460,12 @@ export function createStudio(props: {
           "statusLine.withSidebar",
           "statusLine.home",
           "statusLine.autoScrollSeconds",
+          "statusLine.showPlan",
           "statusLine.runsOut",
+          "statusLine.resetCredits",
           "statusLine.window." + ALL_PROVIDERS,
           "words.onlyCurrentModel",
+          "words.customProviderPrefix",
         ]),
       ];
     if (surface() === "toast") {
@@ -495,10 +498,16 @@ export function createStudio(props: {
       return [...switches(), ...fields(["collapsed.window." + ALL_PROVIDERS, "collapsed.runsOut"])];
     return fields([
       "sidebar.sessionTokens",
+      "sidebar.showPlan",
+      "sidebar.resetCredits",
       "sidebar.runsOut",
       "layout.providerGap",
       "preset.layout",
-      ...(["words.onlyCurrentModel", "words.detail"].includes(selected()) ? [selected()] : []),
+      ...(["words.onlyCurrentModel", "words.customProviderPrefix", "words.detail"].includes(
+        selected(),
+      )
+        ? [selected()]
+        : []),
     ]);
   });
   const context = createMemo((): Action[] => {

@@ -57,7 +57,13 @@ describe("the Settings page's sections", () => {
       ...SURFACES.flatMap((surface) => editorKeys(surface, RULES)),
     ];
     // The terminal's "Next to the sidebar": Desktop's page has "Next to the side panel" instead.
-    const terminalOnly = ["statusLine.withSidebar", "statusLine.position", "system.settingsMenu"];
+    const terminalOnly = [
+      "statusLine.withSidebar",
+      "statusLine.position",
+      "sidebar.resetCredits",
+      "statusLine.resetCredits",
+      "system.settingsMenu",
+    ];
     const editable = Object.entries(SETTINGS_SCHEMA)
       .filter(([key, rule]) => key !== "version" && !("fileOnly" in rule && rule.fileOnly))
       .map(([key]) => key)
@@ -154,6 +160,7 @@ describe("the Settings page's sections", () => {
   it("resets a surface's rows and tree but keeps its row names", () => {
     expect(resetKeys(section("sidebar"), RULES)).toEqual([
       "sidebar.sessionTokens",
+      "sidebar.showPlan",
       "sidebar.runsOut",
       "sidebar.hidden",
       "sidebar.providerOrder",
